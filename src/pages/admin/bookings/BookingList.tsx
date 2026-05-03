@@ -1,0 +1,3034 @@
+import { useEffect, useState, useRef, useMemo } from 'react';
+import api from '@/common/utils/api';
+import { printInvoiceMira } from '@/common/utils/printInvoice';
+import BookingEditModal from './BookingEditModal';
+import {
+    Button,
+    Tag,
+    Table,
+    Card,
+    Input,
+    Select,
+    DatePicker,
+    Row,
+    Col,
+    Modal,
+    Tabs,
+    Form,
+    Spin,
+    Upload,
+    Checkbox,
+} from 'antd';
+import { toast } from 'sonner';
+import dayjs from 'dayjs';
+import 'dayjs/locale/vi';
+import {
+    CheckOutlined,
+    DollarOutlined,
+    PlayCircleOutlined,
+    StopOutlined,
+    ClockCircleOutlined,
+    CheckCircleOutlined,
+    PlaySquareOutlined,
+    CloseCircleOutlined,
+    FileTextOutlined,
+    EyeOutlined,
+    EditOutlined,
+    UploadOutlined,
+    PlusOutlined,
+    SearchOutlined,
+    ReloadOutlined
+} from '@ant-design/icons';
+import { 
+    PackageCheck, 
+    User, 
+    MapPin, 
+    Clock, 
+    Minus, 
+    Plus, 
+    Info, 
+    ShoppingBag, 
+    CreditCard,
+    ChevronRight,
+    X,
+    Layers
+} from 'lucide-react';
+import { io } from 'socket.io-client';
+
+dayjs.locale('vi');
+
+const { TextArea } = Input;
+
+// helper format tiền
+const formatVND = (v: number = 0) =>
+    v.toLocaleString('vi-VN', { style: 'currency', currency: 'VND' });
+interface BookingSlot {
+    startTime: string;
+    endTime: string;
+}
+
+interface Booking {
+    _id: string;
+    code: string;
+    orderId?: any;
+    customerId?: {
+        _id?: string;
+        username?: string;
+        name?: string;
+        phone?: string;
+        email?: string;
+        avatar?: string;
+    };
+    customerInfo?: {
+        name?: string;
+        phone?: string;
+        email?: string;
+        avatar?: string;
+    };
+    courtId?: { _id: string; name: string };
+    date: string;
+    startTime: string;
+    endTime: string;
+    total: number;
+    slots?: BookingSlot[];
+    createdBy: 'admin' | 'user';
+    status: string;
+    paymentStatus: 'unpaid' | 'partial' | 'paid' | 'refunded';
+    paymentMethod?: string;
+    createdAt?: string;
+
+    cancelReason?: string;
+    refundStatus?: 'none' | 'pending' | 'processing' | 'refunded' | 'rejected';
+    refundAccountNumber?: string;
+    refundAccountName?: string;
+    refundBankName?: string;
+    refundNote?: string;
+
+    fieldAmount?: number;
+    equipmentTotal?: number;
+    discountTotal?: number; // Tổng tiền giảm (voucher)
+
+    // thông tin voucher
+    voucherId?: string;
+    voucherCode?: string;
+    voucherDiscount?: number;
+    voucher?: { code?: string };
+    voucherSnapshot?: {
+        discountType?: 'percent' | 'amount';
+        discountValue?: number;
+        maxDiscountValue?: number;
+        minOrderValue?: number;
+        code?: string;
+    };
+
+    // thông tin cọc / đã thanh toán trước
+    depositAmount?: number;
+    depositStatus?: 'pending' | 'paid' | 'refunded' | 'forfeited';
+    depositMethod?: string;
+
+    // thông tin hoàn tiền từ admin (optional)
+    refund?: {
+        adminReason?: string;
+        billImage?: string;
+    };
+    refundAdminReason?: string;
+    refundBillImage?: string;
+    hasInvoice?: boolean;
+    invoiceId?: string | null;
+}
+
+interface DashboardStats {
+    total: number;
+    pending: number;
+    confirmed: number;
+    inUse: number;
+    completed: number;
+    cancelled: number;
+}
+
+interface CourtOption {
+    _id: string;
+    name: string;
+}
+
+const STATUS_LABELS: Record<string, string> = {
+    pending: 'Chờ xác nhận',
+    confirmed: 'Đã xác nhận',
+    in_use: 'Đang sử dụng',
+    completed: 'Hoàn thành',
+    cancelled: 'Đã hủy',
+};
+
+const PAYMENT_LABELS: Record<string, string> = {
+    unpaid: 'Chưa thanh toán',
+    partial: 'Đã thanh toán',
+    paid: 'Đã thanh toán',
+    refunded: 'Đã hoàn tiền',
+};
+
+// text hiển thị phương thức thanh toán cho hóa đơn
+const PAYMENT_METHOD_TEXT: Record<string, string> = {
+    cash: 'Tiền mặt',
+    transfer: 'Chuyển khoản',
+};
+
+const REFUND_LABELS: Record<string, string> = {
+    none: 'Không có hoàn tiền',
+    pending: 'Đang chờ xử lý hoàn tiền',
+    processing: 'Đang hoàn tiền',
+    refunded: 'Hoàn tiền xong',
+    rejected: 'Từ chối hoàn tiền',
+};
+
+
+
+type RefundFilter = 'all' | 'pending' | 'processing' | 'refunded' | 'rejected';
+
+const REFUND_OPTIONS: { value: Exclude<RefundFilter, 'all'>; label: string }[] = [
+    { value: 'pending', label: 'Đang chờ xử lý hoàn tiền' },
+    { value: 'processing', label: 'Đang hoàn tiền' },
+    { value: 'refunded', label: 'Hoàn tiền xong' },
+    { value: 'rejected', label: 'Từ chối hoàn tiền' },
+];
+
+const getRefundActionOptions = (current: Booking['refundStatus'] | undefined) => {
+    // trạng thái hiện tại của booking
+    const cur: Exclude<RefundFilter, 'all'> = (current as any) || 'pending';
+
+    // Flow chuyển trạng thái:
+
+    const FLOW: Record<Exclude<RefundFilter, 'all'>, Exclude<RefundFilter, 'all'>[]> = {
+        pending: ['pending', 'processing'], // ❗ không có 'refunded' ở đây
+        processing: ['processing', 'refunded', 'rejected'],
+        refunded: ['refunded'],
+        rejected: ['rejected'],
+    };
+
+    const allowed = FLOW[cur] || ['pending'];
+
+    return REFUND_OPTIONS.map((opt) => ({
+        ...opt,
+        disabled: !allowed.includes(opt.value),
+    }));
+};
+
+//  THIẾT BỊ KHI CHECK-IN
+interface EquipmentItem {
+    key: string;
+    equipmentId: string;
+    name: string;
+    mode: 'rent' | 'sell';
+    price: number;
+    stock: number;
+    unit?: string;
+}
+interface QrData {
+    image: string;
+    amount: number;
+}
+
+// số tiền còn phải thu (total - cọc đã trả)
+const getOutstandingAmount = (b: Booking | null) => {
+    if (!b) return 0;
+    const total = Number(b.total || 0);
+    const deposit = Number(b.depositAmount || 0);
+    return Math.max(0, total - deposit);
+};
+// xác định thiết bị thuê hay bán
+const getModeText = (mode?: string | null) => {
+    if (mode === 'rent') return 'Thuê';
+    if (mode === 'sell') return 'Bán';
+    return '';
+};
+
+export default function BookingList() {
+    const [bookings, setBookings] = useState<Booking[]>([]);
+    const [stats, setStats] = useState<DashboardStats>({
+        total: 0,
+        pending: 0,
+        confirmed: 0,
+        inUse: 0,
+        completed: 0,
+        cancelled: 0,
+    });
+    const [courts, setCourts] = useState<CourtOption[]>([]);
+    const [loading, setLoading] = useState(false);
+
+    const [filters, setFilters] = useState({
+        search: '',
+        status: '',
+        date: null as any,
+    });
+
+    const [refundFilter, setRefundFilter] = useState<RefundFilter>('all');
+
+    // modal hoàn tiền (xem info ngân hàng / chi tiết admin)
+    const [refundModalOpen, setRefundModalOpen] = useState(false);
+    const [refundModalMode, setRefundModalMode] = useState<'account' | 'admin'>('account');
+    const [selectedRefundBooking, setSelectedRefundBooking] = useState<Booking | null>(null);
+
+    // modal sửa giờ/sân
+    const [editModalOpen, setEditModalOpen] = useState(false);
+    const [editingBooking, setEditingBooking] = useState<Booking | null>(null);
+
+    // modal checkin / thêm thiết bị
+    const [checkinModalOpen, setCheckinModalOpen] = useState(false);
+    const [checkinBooking, setCheckinBooking] = useState<Booking | null>(null);
+    const [checkinMode, setCheckinMode] = useState<'checkin' | 'add_equipment'>('checkin');
+    const [equipmentList, setEquipmentList] = useState<EquipmentItem[]>([]);
+    const [equipmentQty, setEquipmentQty] = useState<Record<string, number>>({});
+    const [equipmentBaseQty, setEquipmentBaseQty] = useState<Record<string, number>>({});
+
+    // modal thanh toán
+    const [paymentModalOpen, setPaymentModalOpen] = useState(false);
+    const [paymentBooking, setPaymentBooking] = useState<Booking | null>(null);
+    const [paymentLoading, setPaymentLoading] = useState(false);
+    const [paymentForm] = Form.useForm();
+    const [paymentDiscount, setPaymentDiscount] = useState<number>(0);
+    // modal sate HỦY ĐƠN TIỀN MẶT (admin)
+    const [cancelCashModalOpen, setCancelCashModalOpen] = useState(false);
+    const [cancelCashBooking, setCancelCashBooking] = useState<Booking | null>(null);
+    const [cancelCashLoading, setCancelCashLoading] = useState(false);
+    const [cancelRefundDeposit, setCancelRefundDeposit] = useState(false);
+    const [cancelAdminReason, setCancelAdminReason] = useState('');
+
+    // modal hóa đơn
+    const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
+    const [invoiceDetail, setInvoiceDetail] = useState<any | null>(null);
+    const [invoiceLoading, setInvoiceLoading] = useState(false);
+    const invoicePrintRef = useRef<HTMLDivElement | null>(null);
+
+    // modal chi tiết đơn đang sử dụng (thiết bị)
+    const [detailModalOpen, setDetailModalOpen] = useState(false);
+    const [detailLoading, setDetailLoading] = useState(false);
+    const [detailData, setDetailData] = useState<{
+        booking: Booking;
+        items: {
+            _id: string;
+            name: string;
+            mode: 'rent' | 'sell';
+            qty: number;
+            price: number;
+            subtotal: number;
+            unit?: string;
+        }[];
+    } | null>(null);
+
+    // modal từ chối hoàn tiền
+    const [rejectModal, setRejectModal] = useState<{
+        open: boolean;
+        booking: Booking | null;
+    }>({ open: false, booking: null });
+    const [rejectReason, setRejectReason] = useState('');
+
+    // modal upload bill hoàn tiền
+    const [billModal, setBillModal] = useState<{
+        open: boolean;
+        booking: Booking | null;
+    }>({ open: false, booking: null });
+    const [billFileList, setBillFileList] = useState<any[]>([]);
+    const [billUploading, setBillUploading] = useState(false);
+
+    // Gộp các thiết bị trong detail (xem chi tiết đơn in_use)
+    const mergedDetailItems = useMemo(() => {
+        if (!detailData?.items) return [];
+
+        const map: Record<string, (typeof detailData.items)[number]> = {};
+
+        detailData.items.forEach((it) => {
+            const key = `${it.name}_${it.mode}_${it.price}_${it.unit || ''}`;
+            if (map[key]) {
+                map[key] = {
+                    ...map[key],
+                    qty: map[key].qty + it.qty,
+                    subtotal: map[key].subtotal + it.subtotal,
+                };
+            } else {
+                map[key] = { ...it };
+            }
+        });
+
+        return Object.values(map);
+    }, [detailData]);
+
+    // load danh sách thiết bị + số lượng đã thuê trước đó
+    const loadCheckinEquipments = async (bookingId?: string) => {
+        try {
+            const equipRes = await api.get('/equipments');
+            const rawEquipments = equipRes.data?.data || equipRes.data || [];
+
+            // nếu có bookingId -> lấy BookingItem hiện tại
+            const baseQty: Record<string, number> = {};
+            if (bookingId) {
+                try {
+                    const itemsRes = await api.get(`/bookings/${bookingId}/equipments-detail`);
+                    const items = itemsRes.data?.data || [];
+
+                    items.forEach((it: any) => {
+                        const mode: 'rent' | 'sell' = it.mode === 'sell' ? 'sell' : 'rent';
+                        const eqId =
+                            typeof it.equipmentId === 'string'
+                                ? it.equipmentId
+                                : it.equipmentId?._id || it.equipmentId?.id;
+
+                        if (!eqId) return;
+                        const key = `${eqId}_${mode}`;
+                        baseQty[key] = (baseQty[key] || 0) + (it.qty || 0);
+                    });
+                } catch (err) {
+                    console.error('Không lấy được thiết bị đã thuê:', err);
+                }
+            }
+
+            const equipments: EquipmentItem[] = [];
+
+            rawEquipments.forEach((e: any) => {
+                const unit = e.unit || 'cái';
+                const stock = e.availableQuantity ?? e.stockLeft ?? e.stock ?? e.totalQuantity ?? 0;
+
+                if (e.mode === 'rent' || e.mode === 'both') {
+                    if (e.rentPrice && e.rentPrice > 0) {
+                        equipments.push({
+                            key: `${e._id}_rent`,
+                            equipmentId: e._id,
+                            name: e.name,
+                            mode: 'rent',
+                            price: e.rentPrice,
+                            stock,
+                            unit,
+                        });
+                    }
+                }
+
+                if (e.mode === 'sell' || e.mode === 'both') {
+                    if (e.salePrice && e.salePrice > 0) {
+                        equipments.push({
+                            key: `${e._id}_sell`,
+                            equipmentId: e._id,
+                            name: e.name,
+                            mode: 'sell',
+                            price: e.salePrice,
+                            stock,
+                            unit,
+                        });
+                    }
+                }
+            });
+
+            setEquipmentList(equipments);
+            setEquipmentBaseQty(baseQty);
+            setEquipmentQty(baseQty);
+        } catch (err) {
+            console.error(err);
+            toast.error('Không thể tải danh sách thiết bị!');
+            setEquipmentList([]);
+            setEquipmentQty({});
+            setEquipmentBaseQty({});
+        }
+    };
+
+    const openCheckinModal = async (b: Booking, mode: 'checkin' | 'add_equipment' = 'checkin') => {
+        setCheckinBooking(b);
+        setCheckinMode(mode);
+        setCheckinModalOpen(true);
+        setEquipmentQty({});
+        await loadCheckinEquipments(b._id);
+    };
+
+    const changeEquipmentQty = (key: string, delta: number, maxStock: number) => {
+        setEquipmentQty((prev) => {
+            const current = prev[key] ?? 0;
+            const base = equipmentBaseQty[key] || 0;
+            let next = current + delta;
+
+            if (next < base) next = base;
+            const maxTotal = base + maxStock;
+            if (next > maxTotal) next = maxTotal;
+
+            return { ...prev, [key]: next };
+        });
+    };
+
+    // tính tiền thiết bị mới thêm lần này
+    const addedEquipmentTotal = equipmentList.reduce((sum, item) => {
+        const totalQty = equipmentQty[item.key] || 0;
+        const base = equipmentBaseQty[item.key] || 0;
+        const addQty = Math.max(0, totalQty - base);
+        return sum + addQty * item.price;
+    }, 0);
+
+    const oldEquipmentTotal = checkinBooking?.equipmentTotal || 0;
+    const newEquipmentTotal = oldEquipmentTotal + addedEquipmentTotal;
+
+    const handleConfirmCheckin = async () => {
+        if (!checkinBooking) return;
+
+        const items = equipmentList
+            .map((item) => {
+                const totalQty = equipmentQty[item.key] || 0;
+                const base = equipmentBaseQty[item.key] || 0;
+                const qty = Math.max(0, totalQty - base);
+
+                if (qty <= 0) return null;
+
+                return {
+                    equipmentId: item.equipmentId,
+                    mode: item.mode,
+                    qty,
+                    price: item.price,
+                };
+            })
+            .filter(
+                (
+                    i
+                ): i is {
+                    equipmentId: string;
+                    mode: 'rent' | 'sell';
+                    qty: number;
+                    price: number;
+                } => Boolean(i)
+            );
+
+        try {
+            const url =
+                checkinMode === 'checkin'
+                    ? `/bookings/${checkinBooking._id}/checkin`
+                    : `/bookings/${checkinBooking._id}/equipments`;
+
+            await api.patch(url, {
+                items,
+                equipmentTotal: addedEquipmentTotal,
+            });
+
+            toast.success(
+                checkinMode === 'checkin'
+                    ? '📦 Check-in thành công, đã cộng tiền thiết bị và trừ tồn kho!'
+                    : '📦 Đã thêm thiết bị cho đơn đang sử dụng!'
+            );
+
+            setCheckinModalOpen(false);
+            setCheckinBooking(null);
+            setEquipmentQty({});
+            fetchBookings();
+            fetchStats();
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || 'Lỗi check-in / cập nhật thiết bị!';
+            toast.error(msg);
+        }
+    };
+
+    const fetchStats = async () => {
+        try {
+            const res = await api.get(`/bookings/admin/dashboard?t=${Date.now()}`);
+            setStats(res.data.data || {});
+        } catch {
+            toast.error('Không thể tải thống kê!');
+        }
+    };
+
+    const fetchBookings = async () => {
+        setLoading(true);
+        try {
+            const res = await api.get(`/bookings?t=${Date.now()}`);
+            const rawList: Booking[] = res.data.data || [];
+
+            const list = rawList.map((b) => {
+                const hasDepositPaid = (b.depositAmount || 0) > 0 && b.depositStatus === 'paid';
+
+                let paymentStatus: Booking['paymentStatus'] = (b.paymentStatus as any) || 'unpaid';
+
+                // có cọc đã thanh toán thì mặc định coi là partial,
+                // còn "paid" chỉ khi BE set sau khi tạo hóa đơn
+                if (hasDepositPaid && (paymentStatus === 'unpaid' || paymentStatus === 'partial')) {
+                    paymentStatus = 'partial';
+                }
+
+                return {
+                    ...b,
+                    paymentStatus,
+                };
+            });
+
+            // SẮP XẾP: đơn mới tạo trước (createdAt mới nhất lên đầu)
+            const sorted = [...list].sort((a, b) => {
+                const at = new Date(a.createdAt || a.date).getTime();
+                const bt = new Date(b.createdAt || b.date).getTime();
+
+                // createdAt mới hơn lên trước
+                if (at !== bt) return bt - at;
+
+                // fallback: nếu cùng thời điểm thì sắp theo ngày đá + giờ
+                const aDate = dayjs(a.date);
+                const bDate = dayjs(b.date);
+
+                if (aDate.isValid() && bDate.isValid() && !aDate.isSame(bDate, 'day')) {
+                    return aDate.valueOf() - bDate.valueOf(); // ngày sớm trước
+                }
+
+                const getStart = (x: Booking) => {
+                    if (Array.isArray(x.slots) && x.slots.length > 0) {
+                        return x.slots[0]?.startTime || '';
+                    }
+                    return x.startTime || '';
+                };
+
+                const aStart = getStart(a);
+                const bStart = getStart(b);
+                return aStart.localeCompare(bStart);
+            });
+
+            setBookings(sorted);
+        } catch {
+            toast.error('Không thể tải danh sách đặt sân!');
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const fetchCourts = async () => {
+        try {
+            const res = await api.get('/courts');
+            const list: CourtOption[] =
+                res.data?.data?.map((c: any) => ({ _id: c._id, name: c.name })) || [];
+            setCourts(list);
+        } catch {
+            toast.error('Không thể tải danh sách sân!');
+        }
+    };
+
+    useEffect(() => {
+        fetchBookings();
+        fetchStats();
+        fetchCourts();
+
+        const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || 'http://localhost:3000';
+        const socketInstance = io(SOCKET_URL, {
+            transports: ['websocket'],
+            withCredentials: true,
+        });
+
+        const handleUpdate = () => {
+            fetchBookings();
+            fetchStats();
+        };
+
+        socketInstance.on('booking_global_updated', handleUpdate);
+        socketInstance.on('booking_updated', handleUpdate);
+
+        return () => {
+            socketInstance.off('booking_global_updated', handleUpdate);
+            socketInstance.off('booking_updated', handleUpdate);
+            socketInstance.disconnect();
+        };
+    }, []);
+
+    const showCancelReason = (b: Booking) => {
+        const customerName = b.customerInfo?.name || b.customerId?.name || b.customerId?.username || 'Ẩn danh';
+        const phone = b.customerInfo?.phone || b.customerId?.phone || '';
+
+        Modal.info({
+            centered: true,
+            width: 450,
+            icon: null,
+            title: (
+                <div className="flex items-center gap-2 pb-3 border-b border-slate-100 dark:border-slate-700">
+                    <span className="text-rose-500 text-xl">ℹ️</span>
+                    <span className="font-black text-slate-800 dark:text-slate-100 uppercase tracking-widest text-base">Lý do hủy đơn</span>
+                    <span className="text-rose-600 bg-rose-50 dark:bg-rose-500/10 px-2.5 py-0.5 rounded-full text-xs font-bold ml-auto border border-rose-100 dark:border-rose-500/20">{b.code}</span>
+                </div>
+            ),
+            okText: 'Đóng',
+            okButtonProps: {
+                className: "bg-slate-800 hover:bg-slate-700 dark:bg-slate-200 dark:hover:bg-white text-white dark:text-slate-900 border-none rounded-lg px-6 font-bold shadow-md active:scale-95 transition-all mt-2"
+            },
+            content: (
+                <div className="mt-5 space-y-4">
+                    <div className="bg-slate-50 dark:bg-slate-800/40 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700/60 shadow-xs">
+                        <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">Thông tin khách hàng</div>
+                        <div className="flex items-center justify-between">
+                            <span className="font-bold text-slate-800 dark:text-slate-200 text-[13px]">{customerName}</span>
+                            {phone && <span className="text-slate-500 dark:text-slate-400 text-xs font-mono font-medium">{phone}</span>}
+                        </div>
+                    </div>
+
+                    <div className="bg-linear-to-br from-rose-50/80 to-rose-100/50 dark:from-rose-900/10 dark:to-rose-800/10 p-4 rounded-xl border border-rose-200/60 dark:border-rose-800/30 shadow-xs relative overflow-hidden">
+                        <div className="absolute top-0 right-0 -mr-4 -mt-4 text-6xl text-rose-500/5 dark:text-rose-400/5 font-serif">&quot;</div>
+                        <div className="text-[10px] font-bold text-rose-400 dark:text-rose-500/80 uppercase tracking-widest mb-2 relative z-10">Chi tiết lý do</div>
+                        {b.cancelReason ? (
+                            <p className="text-[13px] text-rose-900 dark:text-rose-200/90 leading-relaxed m-0 italic font-medium relative z-10">
+                                &quot;{b.cancelReason}&quot;
+                            </p>
+                        ) : (
+                            <p className="text-[13px] text-slate-400 m-0 italic relative z-10">
+                                Không có lý do cụ thể.
+                            </p>
+                        )}
+                    </div>
+                </div>
+            ),
+        });
+    };
+
+    const openBookingDetailModal = async (bookingId: string) => {
+        setDetailModalOpen(true);
+        setDetailLoading(true);
+        setDetailData(null);
+
+        try {
+            const res = await api.get(`/bookings/${bookingId}/admin-detail`);
+            const data = res.data?.data || res.data;
+            console.log('data: ', data);
+
+            setDetailData(data);
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || 'Không thể tải chi tiết đơn đặt sân!';
+            toast.error(msg);
+            setDetailModalOpen(false);
+        } finally {
+            setDetailLoading(false);
+        }
+    };
+
+    const openEditModal = (b: Booking) => {
+        setEditingBooking(b);
+        setEditModalOpen(true);
+    };
+
+    const handleAdminCancelCash = (record: Booking) => {
+        setCancelCashBooking(record);
+        setCancelRefundDeposit(false);
+        setCancelAdminReason('');
+        setCancelCashModalOpen(true);
+    };
+
+    const confirmCancelCash = async () => {
+        if (!cancelCashBooking) return;
+        setCancelCashLoading(true);
+        try {
+            await api.post(`/bookings/${cancelCashBooking._id}/admin-cancel-cash`, {
+                refundDeposit: cancelRefundDeposit,
+                adminReason: cancelAdminReason,
+            });
+
+            toast.success('Đã hủy đơn tiền mặt và cập nhật trạng thái tiền');
+            setCancelCashModalOpen(false);
+            setCancelCashBooking(null);
+            fetchBookings();
+            fetchStats();
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || 'Lỗi khi hủy đơn tiền mặt!';
+            toast.error(msg);
+        } finally {
+            setCancelCashLoading(false);
+        }
+    };
+
+    const handleAction = async (
+        id: string,
+        action: 'confirm' | 'cancel' | 'checkin' | 'checkout' | 'paid'
+    ) => {
+        try {
+            if (action === 'confirm') {
+                await api.patch(`/bookings/${id}/confirm`);
+                toast.success('Đã xác nhận đặt sân!');
+            } else if (action === 'cancel') {
+                await api.patch(`/bookings/${id}/cancel`, {
+                    reason: 'Admin hủy đơn',
+                });
+                toast.success('❌ Đã hủy đặt sân!');
+            } else if (action === 'paid') {
+                await api.patch(`/bookings/${id}`, { paymentStatus: 'paid' });
+                toast.success('💵 Đã đánh dấu thanh toán!');
+            } else if (action === 'checkin') {
+                const booking = bookings.find((b) => b._id === id);
+                if (booking) {
+                    openCheckinModal(booking, 'checkin');
+                }
+                return;
+            } else if (action === 'checkout') {
+                const res = await api.patch(`/bookings/${id}/checkout`);
+                console.log('res check out: ', res.data);
+
+                toast.success('🏁 Check-out thành công!');
+            }
+
+            fetchBookings();
+            fetchStats();
+        } catch {
+            toast.error('Lỗi thao tác!');
+        }
+    };
+
+    const openPaymentModal = (b: Booking) => {
+        setPaymentBooking(b);
+        setPaymentDiscount(0);
+
+        paymentForm.setFieldsValue({
+            discount: 0,
+            discountReason: '',
+            method: 'cash',
+        });
+
+        setPaymentModalOpen(true);
+    };
+
+    const openInvoiceModal = async (b: Booking) => {
+        if (!b?.hasInvoice) {
+            toast.error('Đơn này chưa có hóa đơn. Vui lòng bấm "Thanh toán" để tạo hóa đơn trước!');
+            return;
+        }
+
+        try {
+            setInvoiceModalOpen(true);
+            setInvoiceLoading(true);
+            setInvoiceDetail(null);
+
+            const res = await api.get(`/invoices/by-booking/${b._id}`);
+            setInvoiceDetail(res.data);
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || 'Không thể tải thông tin hóa đơn!';
+            toast.error(msg);
+            setInvoiceModalOpen(false);
+        } finally {
+            setInvoiceLoading(false);
+        }
+    };
+
+    const [showQrModal, setShowQrModal] = useState(false);
+    const [qrData, setQrData] = useState<QrData | null>(null);
+
+    const token = localStorage.getItem('token');
+
+    const handleMethodChange = async (value: string) => {
+        // nếu không phải chuyển khoản thì tắt QR
+        if (value !== 'transfer') {
+            setShowQrModal(false);
+            return;
+        }
+
+        // đảm bảo có booking
+        if (!paymentBooking) {
+            toast.error('Không có thông tin đơn thanh toán!');
+            return;
+        }
+
+        try {
+            const res = await fetch('http://localhost:3000/api/bookings/payment/vietqr', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                    bookingId: paymentBooking._id,
+                    amount: paymentFinalTotal, // Updated from paymentBaseTotal to include discounts
+                    customer: {
+                        name:
+                            paymentBooking.customerInfo?.name ||
+                            paymentBooking.customerId?.name ||
+                            'Khách hàng',
+                        phone:
+                            paymentBooking.customerInfo?.phone ||
+                            paymentBooking.customerId?.phone ||
+                            '',
+                        email:
+                            paymentBooking.customerInfo?.email ||
+                            paymentBooking.customerId?.email ||
+                            '',
+                    },
+                }),
+            });
+
+            const result = await res.json();
+
+            const qr = result?.data?.qrImageBase64 as string | undefined;
+            const amount = result?.data?.amount as number | undefined;
+
+            if (qr && typeof amount === 'number') {
+                setQrData({ image: qr, amount });
+                setShowQrModal(true);
+            } else {
+                console.error('Không lấy được mã QR từ API.');
+            }
+        } catch (err) {
+            console.error(err);
+            console.error('Lỗi khi tạo mã QR.');
+        }
+    };
+
+    const handleConfirmPayment = async () => {
+        if (!paymentBooking) return;
+
+        try {
+            const values = await paymentForm.validateFields();
+            const discount = Number(values.discount || 0) || 0;
+
+            setPaymentLoading(true);
+
+            try {
+                await api.post('/invoices', {
+                    bookingId: paymentBooking._id,
+                    discount,
+                    method: values.method,
+                    note: values.note || values.discountReason || '',
+                });
+
+                toast.success('💰 Đã tạo hóa đơn thanh toán!');
+                setPaymentModalOpen(false);
+                setPaymentBooking(null);
+                paymentForm.resetFields();
+                fetchBookings();
+                fetchStats();
+            } catch (err: any) {
+                const msg =
+                    err?.response?.data?.message || 'Lỗi tạo hóa đơn / cập nhật thanh toán!';
+                toast.error(msg);
+            } finally {
+                setPaymentLoading(false);
+            }
+        } catch {}
+    };
+
+    const handleRefundStatusChange = async (id: string, status: RefundFilter | 'none') => {
+        if (status === 'all' || status === 'none') return;
+        const booking = bookings.find((b) => b._id === id);
+        if (!booking) return;
+
+        if (status === 'rejected') {
+            setRejectReason('');
+            setRejectModal({ open: true, booking });
+            return;
+        }
+
+        if (status === 'refunded') {
+            setBillFileList([]);
+            setBillModal({ open: true, booking });
+            return;
+        }
+
+        try {
+            await api.patch(`/bookings/${id}/refund-status`, {
+                status,
+                markPaymentRefunded: false,
+            });
+
+            toast.success('Cập nhật trạng thái hoàn tiền thành công!');
+            fetchBookings();
+            fetchStats();
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || 'Lỗi cập nhật trạng thái hoàn tiền!';
+            toast.error(msg);
+        }
+    };
+
+    const submitRejectRefund = async () => {
+        if (!rejectModal.booking) return;
+        if (!rejectReason.trim()) {
+            toast.error('Vui lòng nhập lý do từ chối hoàn tiền');
+            return;
+        }
+
+        try {
+            await api.post(`/bookings/${rejectModal.booking._id}/refund/reject`, {
+                reason: rejectReason.trim(),
+            });
+
+            toast.success('Đã từ chối yêu cầu hoàn tiền');
+            setRejectModal({ open: false, booking: null });
+            setRejectReason('');
+            fetchBookings();
+            fetchStats();
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || 'Lỗi khi từ chối hoàn tiền!';
+            toast.error(msg);
+        }
+    };
+
+    const submitCompleteRefund = async () => {
+        if (!billModal.booking) return;
+
+        try {
+            setBillUploading(true);
+
+            if (!billFileList.length) {
+                toast.error('Vui lòng chọn ảnh hoá đơn/bill hoàn tiền');
+                setBillUploading(false);
+                return;
+            }
+
+            const file = billFileList[0].originFileObj as File;
+            if (!file) {
+                toast.error('File ảnh không hợp lệ, vui lòng chọn lại!');
+                setBillUploading(false);
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append('file', file);
+
+            const uploadRes = await api.post('/upload/single', formData, {
+                headers: { 'Content-Type': 'multipart/form-data' },
+            });
+
+            const imageUrl =
+                uploadRes.data?.url ||
+                uploadRes.data?.data?.url ||
+                uploadRes.data?.secure_url ||
+                '';
+
+            if (!imageUrl) {
+                toast.error('Upload ảnh bill thất bại, vui lòng thử lại!');
+                setBillUploading(false);
+                return;
+            }
+
+            await api.post(`/bookings/${billModal.booking._id}/refund/complete`, {
+                billImage: imageUrl,
+            });
+
+            toast.success('Đã cập nhật hoàn tiền thành công');
+            setBillModal({ open: false, booking: null });
+            setBillFileList([]);
+            fetchBookings();
+            fetchStats();
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || 'Lỗi khi cập nhật hoàn tiền!';
+            toast.error(msg);
+        } finally {
+            setBillUploading(false);
+        }
+    };
+
+    const filteredBookings = bookings.filter((b) => {
+        const search = filters.search.toLowerCase();
+        const fullName = (b.customerId?.name ||
+            b.customerId?.username ||
+            b.customerInfo?.name ||
+            '') as string;
+
+        const matchesSearch =
+            b.code.toLowerCase().includes(search) || fullName.toLowerCase().includes(search);
+
+        const matchesStatus = filters.status ? b.status === filters.status : true;
+        const matchesDate = filters.date ? dayjs(b.date).isSame(filters.date, 'day') : true;
+        return matchesSearch && matchesStatus && matchesDate;
+    });
+
+    const groupedBookings = useMemo(() => {
+        const map = new Map<string, any>();
+        filteredBookings.forEach((b) => {
+            let key = String(b._id);
+            if (b.orderId) {
+                key = typeof b.orderId === 'object' ? String(b.orderId._id) : String(b.orderId);
+            }
+
+            if (!map.has(key)) {
+                map.set(key, {
+                    ...b,
+                    _id: key,
+                    key,
+                    isGroup: true,
+                    groupedItems: [],
+                });
+            }
+            map.get(key).groupedItems.push(b);
+        });
+
+        const result: any[] = [];
+        map.forEach((g) => {
+            if (g.groupedItems.length === 1) {
+                const child = g.groupedItems[0];
+                result.push({ ...child, key: child._id });
+            } else {
+                g.groupedItems.sort((a: any, b: any) =>
+                    String(a.startTime).localeCompare(String(b.startTime))
+                );
+
+                g.total = g.groupedItems.reduce((sum: number, c: any) => {
+                    if (c.status === 'cancelled') return sum;
+                    return sum + (Number(c.total) || 0);
+                }, 0);
+
+                const firstStatus = g.groupedItems[0].status;
+                const allSameStatus = g.groupedItems.every((c: any) => c.status === firstStatus);
+                g.status = allSameStatus ? firstStatus : 'multiple';
+
+                const firstPayStatus = g.groupedItems[0].paymentStatus;
+                const allSamePayStatus = g.groupedItems.every((c: any) => c.paymentStatus === firstPayStatus);
+                g.paymentStatus = allSamePayStatus ? firstPayStatus : 'multiple';
+
+                if (g.orderId) {
+                    g.code = typeof g.orderId === 'object' ? g.orderId.code : g.code;
+                }
+                result.push(g);
+            }
+        });
+
+        result.sort((a, b) => {
+            const at = new Date(a.createdAt || a.date).getTime();
+            const bt = new Date(b.createdAt || b.date).getTime();
+            if (at !== bt) return bt - at;
+
+            const aDate = dayjs(a.date);
+            const bDate = dayjs(b.date);
+            if (aDate.isValid() && bDate.isValid() && !aDate.isSame(bDate, 'day')) {
+                return aDate.valueOf() - bDate.valueOf();
+            }
+
+            const getStart = (x: any) => {
+                if (Array.isArray(x.groupedItems) && x.groupedItems.length > 0) {
+                    return x.groupedItems[0]?.startTime || '';
+                }
+                return x.startTime || '';
+            };
+            return getStart(a).localeCompare(getStart(b));
+        });
+
+        return result;
+    }, [filteredBookings]);
+
+    const refundBase = bookings.filter((b) => b.refundStatus && b.refundStatus !== 'none');
+
+    const filteredRefundBookings = refundBase.filter((b) => {
+        const search = filters.search.toLowerCase();
+        const fullName = (b.customerId?.name ||
+            b.customerId?.username ||
+            b.customerInfo?.name ||
+            '') as string;
+
+        const matchesSearch =
+            b.code.toLowerCase().includes(search) || fullName.toLowerCase().includes(search);
+
+        const matchesDate = filters.date ? dayjs(b.date).isSame(filters.date, 'day') : true;
+
+        const rs = b.refundStatus || 'none';
+        const matchesRefundFilter = refundFilter === 'all' ? true : rs === refundFilter;
+
+        return matchesSearch && matchesDate && matchesRefundFilter;
+    });
+
+    const bookingColumns: any = [
+        {
+            title: 'Mã đặt',
+            dataIndex: 'code',
+            key: 'code',
+            width: 150,
+            render: (v: string, b: any) => (
+                <div className="flex flex-col gap-1">
+                    <div className="flex items-center gap-2">
+                        {b.isGroup ? (
+                            <div className="flex items-center justify-center w-6 h-6 rounded bg-indigo-50 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-400">
+                                <Layers size={14} />
+                            </div>
+                        ) : (
+                            <div className="flex items-center justify-center w-6 h-6 rounded bg-slate-50 dark:bg-slate-800 text-slate-500">
+                                <FileTextOutlined style={{ fontSize: 12 }} />
+                            </div>
+                        )}
+                        <span className="font-black text-slate-900 dark:text-slate-100 tracking-tight text-sm">
+                            {v}
+                        </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 px-1">
+                        {/* Hidden as requested: ĐƠN GỘP/ĐƠN LẺ */}
+                    </div>
+                </div>
+            ),
+        },
+        {
+            title: 'Khách hàng',
+            key: 'customer',
+            render: (b: Booking) => {
+                const name =
+                    b.customerInfo?.name ||
+                    b.customerId?.name ||
+                    b.customerId?.username ||
+                    'Ẩn danh';
+
+                const phone = b.customerInfo?.phone || b.customerId?.phone;
+                const email = b.customerInfo?.email || b.customerId?.email;
+
+                return (
+                    <div className="flex flex-col">
+                        <span className="font-medium text-gray-800 dark:text-gray-200 whitespace-nowrap">{name}</span>
+                        {phone && <span className='text-xs text-gray-500 dark:text-gray-400 mt-px'>{phone}</span>}
+                        {email && <span className='text-[11px] text-gray-400 dark:text-gray-500 truncate max-w-[140px]'>{email}</span>}
+                    </div>
+                );
+            },
+        },
+        {
+            title: 'Sân',
+            key: 'court',
+            render: (b: Booking) => b.courtId?.name,
+        },
+        {
+            title: 'Ngày đặt',
+            key: 'date',
+            render: (b: Booking) => dayjs(b.date).format('DD/MM/YYYY'),
+        },
+        {
+            title: 'Giờ chơi',
+            key: 'time',
+            render: (b: any) => {
+                if (b.isGroup) {
+                    return (
+                        <div className="flex flex-col gap-1.5 py-1">
+                            {b.groupedItems.map((s: any, idx: number) => (
+                                <div key={idx} className="flex items-center gap-2">
+                                    <span className="shrink-0 text-[10px] font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-500/10 px-1.5 py-0.5 rounded leading-none border border-indigo-100 dark:border-indigo-500/20">
+                                        Ca {idx+1}
+                                    </span>
+                                    <div className="flex items-center gap-1.5 px-2 py-1 bg-slate-50/50 dark:bg-slate-800/40 text-slate-700 dark:text-slate-300 rounded border border-slate-100 dark:border-slate-700/50 text-[11px] font-bold">
+                                        <Clock size={10} className="opacity-70" />
+                                        {s.startTime} - {s.endTime}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    );
+                }
+
+                return (
+                    <div className="flex items-center gap-2 px-2.5 py-1 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-lg border border-slate-100 dark:border-slate-700 text-[12px] font-bold">
+                        <Clock size={12} className="opacity-70" />
+                        {b.startTime} - {b.endTime}
+                    </div>
+                );
+            },
+        },
+
+        {
+            title: 'Tổng tiền',
+            dataIndex: 'total',
+            render: (t: number) => (t ? formatVND(t) : '-'),
+        },
+
+        {
+            title: 'Trạng thái',
+            dataIndex: 'status',
+            render: (s: string, b: any) => {
+                const getStatusStyle = (st: string) => {
+                    const config: Record<string, { bg: string; text: string; bgDark: string; textDark: string; border: string }> = {
+                        confirmed: { bg: 'bg-blue-100/60', text: 'text-blue-700', bgDark: 'dark:bg-blue-500/10', textDark: 'dark:text-blue-300', border: 'border-blue-200 dark:border-blue-500/30' },
+                        pending: { bg: 'bg-orange-100/60', text: 'text-orange-700', bgDark: 'dark:bg-orange-500/10', textDark: 'dark:text-orange-300', border: 'border-orange-200 dark:border-orange-500/30' },
+                        in_use: { bg: 'bg-purple-100/60', text: 'text-purple-700', bgDark: 'dark:bg-purple-500/10', textDark: 'dark:text-purple-300', border: 'border-purple-200 dark:border-purple-500/30' },
+                        completed: { bg: 'bg-emerald-100/60', text: 'text-emerald-700', bgDark: 'dark:bg-emerald-500/10', textDark: 'dark:text-emerald-300', border: 'border-emerald-200 dark:border-emerald-500/30' },
+                        cancelled: { bg: 'bg-rose-100/60', text: 'text-rose-700', bgDark: 'dark:bg-rose-500/10', textDark: 'dark:text-rose-300', border: 'border-rose-200 dark:border-rose-500/30' },
+                    };
+                    return config[st] || { bg: 'bg-gray-50', text: 'text-gray-700', bgDark: 'dark:bg-gray-800/50', textDark: 'dark:text-gray-400', border: 'border-gray-200 dark:border-gray-700' };
+                };
+
+                if (s === 'multiple') {
+                    return (
+                        <div className="flex flex-col gap-1">
+                            {b.groupedItems.map((child: any, idx: number) => {
+                                const childStatus = child.status;
+                                const style = getStatusStyle(childStatus);
+                                return (
+                                    <span key={idx} className={`px-2 py-0.5 text-[11px] font-medium rounded-full border truncate max-w-fit ${style.bg} ${style.text} ${style.bgDark} ${style.textDark} ${style.border}`}>
+                                        {STATUS_LABELS[childStatus] || childStatus}
+                                    </span>
+                                );
+                            })}
+                        </div>
+                    );
+                }
+
+                const style = getStatusStyle(s);
+                return (
+                    <span className={`px-2.5 py-1 text-[13px] font-medium rounded-full border ${style.bg} ${style.text} ${style.bgDark} ${style.textDark} ${style.border}`}>
+                        {STATUS_LABELS[s] || s}
+                    </span>
+                );
+            },
+        },
+        {
+            title: 'Thao tác',
+            key: 'actions',
+            render: (b: any) => {
+                 const renderRowActions = (child: Booking) => {
+                     const btnBase = "p-2 rounded-lg transition-all active:scale-90 flex items-center justify-center border shadow-xs";
+                     
+                     return (
+                         <div className="flex items-center gap-2 flex-wrap">
+                             {child.status === 'in_use' && (
+                                 <button
+                                     onClick={() => openBookingDetailModal(child._id)}
+                                     className={`${btnBase} bg-slate-50 dark:bg-slate-800/40 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700/60`}
+                                     title="Xem chi tiết"
+                                 >
+                                     <EyeOutlined style={{ fontSize: 16 }} />
+                                 </button>
+                             )}
+                             {child.status === 'pending' && (
+                                 <>
+                                     <button 
+                                         onClick={() => handleAction(child._id, 'confirm')} 
+                                         className={`${btnBase} bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-100 dark:border-emerald-500/20 hover:bg-emerald-100 dark:hover:bg-emerald-500/20`} 
+                                         title="Xác nhận"
+                                     >
+                                         <CheckOutlined style={{ fontSize: 16 }} />
+                                     </button>
+                                     <button 
+                                         onClick={() => openEditModal(child)} 
+                                         className={`${btnBase} bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-100 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20`} 
+                                         title="Sửa"
+                                     >
+                                         <EditOutlined style={{ fontSize: 16 }} />
+                                     </button>
+                                     <button 
+                                         onClick={() => child.paymentMethod === 'cash' ? handleAdminCancelCash(child) : handleAction(child._id, 'cancel')} 
+                                         className={`${btnBase} bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-100 dark:border-rose-500/20 hover:bg-rose-100 dark:hover:bg-rose-500/20`} 
+                                         title="Hủy"
+                                     >
+                                         <CloseCircleOutlined style={{ fontSize: 16 }} />
+                                     </button>
+                                 </>
+                             )}
+                             {child.status === 'confirmed' && (
+                                 <>
+                                     <button 
+                                         onClick={() => handleAction(child._id, 'checkin')} 
+                                         className={`${btnBase} bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-100 dark:border-indigo-500/20 hover:bg-indigo-100 dark:hover:bg-indigo-500/20`} 
+                                         title="Check-in"
+                                     >
+                                         <PlayCircleOutlined style={{ fontSize: 16 }} />
+                                     </button>
+                                     <button 
+                                         onClick={() => openEditModal(child)} 
+                                         className={`${btnBase} bg-slate-50 dark:bg-slate-800/40 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700/60`} 
+                                         title="Sửa"
+                                     >
+                                         <EditOutlined style={{ fontSize: 16 }} />
+                                     </button>
+                                     <button 
+                                         onClick={() => child.paymentMethod === 'cash' ? handleAdminCancelCash(child) : handleAction(child._id, 'cancel')} 
+                                         className={`${btnBase} bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-100 dark:border-rose-500/20 hover:bg-rose-100 dark:hover:bg-rose-500/20`} 
+                                         title="Hủy"
+                                     >
+                                         <CloseCircleOutlined style={{ fontSize: 16 }} />
+                                     </button>
+                                 </>
+                             )}
+                             {child.status === 'in_use' && (
+                                 <>
+                                     <button 
+                                         onClick={() => openCheckinModal(child, 'add_equipment')} 
+                                         className={`${btnBase} bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-100 dark:border-amber-500/20 hover:bg-amber-100 dark:hover:bg-amber-500/20`} 
+                                         title="Thêm thiết bị"
+                                     >
+                                         <PlusOutlined style={{ fontSize: 16 }} />
+                                     </button>
+                                     <button 
+                                         onClick={() => handleAction(child._id, 'checkout')} 
+                                         className={`${btnBase} bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-100 dark:border-emerald-500/20 hover:bg-emerald-100 dark:hover:bg-emerald-500/20`} 
+                                         title="Check-out"
+                                     >
+                                         <StopOutlined style={{ fontSize: 16 }} />
+                                     </button>
+                                 </>
+                             )}
+                             {child.status === 'completed' && (
+                                 child.hasInvoice ? (
+                                     <button onClick={() => openInvoiceModal(child)} className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-lg font-bold text-[11px] flex gap-1.5 items-center hover:bg-slate-200 dark:hover:bg-slate-700 transition-all border border-slate-300 dark:border-slate-600 shadow-xs">
+                                         <FileTextOutlined style={{ fontSize: 14 }} /> HÓA ĐƠN
+                                     </button>
+                                 ) : (
+                                     <button onClick={() => openPaymentModal(child)} className="px-3 py-1.5 bg-emerald-600 text-white rounded-lg font-bold text-[11px] flex gap-1.5 items-center hover:bg-emerald-700 transition-all border border-emerald-500">
+                                         <DollarOutlined style={{ fontSize: 14 }} /> THANH TOÁN
+                                     </button>
+                                 )
+                             )}
+                         </div>
+                     );
+                 };
+
+                if (b.isGroup) {
+                    return (
+                        <div className="flex flex-col gap-1.5">
+                            {b.groupedItems.map((child: Booking, idx: number) => (
+                                 <div key={idx} className="flex items-center gap-2 border-b border-dashed border-slate-100 dark:border-white/5 pb-2.5 last:border-0 last:pb-0">
+                                     <span className="shrink-0 text-[10px] font-bold text-slate-400 bg-slate-50 dark:bg-white/5 px-1.5 py-0.5 rounded leading-none w-max">
+                                         Ca {idx+1}
+                                     </span>
+                                     {renderRowActions(child)}
+                                 </div>
+                            ))}
+                        </div>
+                    );
+                }
+
+                return renderRowActions(b);
+            },
+        },
+    ];
+
+    const refundColumns = [
+        {
+            title: 'Mã đơn',
+            dataIndex: 'code',
+            key: 'code',
+            width: 130,
+            render: (v: string) => <b>{v}</b>,
+        },
+        {
+            title: 'Khách hàng',
+            key: 'customer',
+            render: (b: Booking) => {
+                const name =
+                    b.customerInfo?.name ||
+                    b.customerId?.name ||
+                    b.customerId?.username ||
+                    'Ẩn danh';
+
+                const phone = b.customerInfo?.phone || b.customerId?.phone;
+                const email = b.customerInfo?.email || b.customerId?.email;
+
+                return (
+                    <div className="flex items-center gap-3">
+                        <div className="w-9 h-9 shrink-0 rounded-full bg-linear-to-br from-orange-100 to-amber-100 dark:from-orange-900/40 dark:to-amber-900/40 flex items-center justify-center text-orange-700 dark:text-orange-400 font-bold border border-orange-200 dark:border-orange-800 shadow-sm">
+                            {(name || 'A').charAt(0).toUpperCase()}
+                        </div>
+                        <div className="flex flex-col">
+                            <span className="font-medium text-gray-800 dark:text-gray-200 whitespace-nowrap">{name}</span>
+                            {phone && <span className='text-xs text-gray-500 dark:text-gray-400 mt-px'>{phone}</span>}
+                            {email && <span className='text-[11px] text-gray-400 dark:text-gray-500 truncate max-w-[140px]'>{email}</span>}
+                        </div>
+                    </div>
+                );
+            },
+        },
+
+        {
+            title: 'Sân',
+            key: 'court',
+            render: (b: Booking) => b.courtId?.name,
+        },
+        {
+            title: 'Ngày / Giờ',
+            key: 'date',
+            render: (b: Booking) => (
+                <div>
+                    <div>{dayjs(b.date).format('DD/MM/YYYY')}</div>
+                    <div className='text-xs text-gray-500'>
+                        {b.startTime} - {b.endTime}
+                    </div>
+                </div>
+            ),
+        },
+        {
+            title: 'Tổng tiền',
+            dataIndex: 'total',
+            render: (t: number) => (t ? formatVND(t) : '-'),
+        },
+        {
+            title: 'Thanh toán',
+            dataIndex: 'paymentStatus',
+            render: (_: any, record: Booking) => {
+                const s = record.paymentStatus;
+
+                let style = { bg: 'bg-rose-50', text: 'text-rose-700', bgDark: 'dark:bg-rose-900/40', textDark: 'dark:text-rose-400', border: 'border-rose-200 dark:border-rose-800' };
+                if (s === 'paid' || s === 'partial' || s === 'refunded') {
+                    style = { bg: 'bg-emerald-50', text: 'text-emerald-700', bgDark: 'dark:bg-emerald-900/40', textDark: 'dark:text-emerald-400', border: 'border-emerald-200 dark:border-emerald-800' };
+                }
+
+                return (
+                    <span className={`px-2.5 py-1 text-[13px] font-medium rounded-full border ${style.bg} ${style.text} ${style.bgDark} ${style.textDark} ${style.border}`}>
+                        {PAYMENT_LABELS[s] || s}
+                    </span>
+                );
+            },
+        },
+
+        {
+            title: 'Trạng thái hoàn tiền',
+            dataIndex: 'refundStatus',
+            key: 'refundStatus',
+            render: (rs: Booking['refundStatus']) => {
+                const value = rs || 'none';
+                const config: Record<string, { bg: string; text: string; bgDark: string; textDark: string; border: string }> = {
+                    none: { bg: 'bg-gray-50', text: 'text-gray-600', bgDark: 'dark:bg-gray-800/40', textDark: 'dark:text-gray-400', border: 'border-gray-200 dark:border-gray-700' },
+                    pending: { bg: 'bg-orange-50', text: 'text-orange-700', bgDark: 'dark:bg-orange-900/40', textDark: 'dark:text-orange-400', border: 'border-orange-200 dark:border-orange-800' },
+                    processing: { bg: 'bg-blue-50', text: 'text-blue-700', bgDark: 'dark:bg-blue-900/40', textDark: 'dark:text-blue-400', border: 'border-blue-200 dark:border-blue-800' },
+                    refunded: { bg: 'bg-emerald-50', text: 'text-emerald-700', bgDark: 'dark:bg-emerald-900/40', textDark: 'dark:text-emerald-400', border: 'border-emerald-200 dark:border-emerald-800' },
+                    rejected: { bg: 'bg-rose-50', text: 'text-rose-700', bgDark: 'dark:bg-rose-900/40', textDark: 'dark:text-rose-400', border: 'border-rose-200 dark:border-rose-800' },
+                };
+                
+                const style = config[value] || config.none;
+
+                return (
+                    <span className={`px-2.5 py-1 text-[13px] font-medium rounded-full border ${style.bg} ${style.text} ${style.bgDark} ${style.textDark} ${style.border}`}>
+                        {REFUND_LABELS[value] || 'Không có hoàn tiền'}
+                    </span>
+                );
+            },
+        },
+        {
+            title: 'Thao tác hoàn tiền',
+            key: 'refundActions',
+            render: (b: Booking) => {
+                const currentStatus: Exclude<RefundFilter, 'all'> =
+                    (b.refundStatus as any) || 'pending';
+
+                const options = getRefundActionOptions(b.refundStatus);
+
+                return (
+                    <Select
+                        size='small'
+                        style={{ minWidth: 190 }}
+                        value={currentStatus}
+                        onChange={(v: RefundFilter) => handleRefundStatusChange(b._id, v)}
+                        options={options}
+                    />
+                );
+            },
+        },
+        {
+            title: 'Chi tiết hoàn tiền',
+            key: 'refundDetail',
+            render: (b: Booking) => {
+                const hasAdminDetail = Boolean(
+                    b.refund?.adminReason ||
+                    b.refund?.billImage ||
+                    b.refundAdminReason ||
+                    b.refundBillImage
+                );
+
+                return (
+                    <Button
+                        size='small'
+                        onClick={() => openRefundModal(b, 'admin')}
+                        disabled={!hasAdminDetail}
+                    >
+                        Xem chi tiết
+                    </Button>
+                );
+            },
+        },
+        {
+            title: 'Thông tin hoàn tiền',
+            key: 'refundInfo',
+            render: (b: Booking) => {
+                const hasRefundInfo = Boolean(
+                    b.refundAccountNumber || b.refundAccountName || b.refundBankName || b.refundNote
+                );
+
+                return (
+                    <Button
+                        size='small'
+                        onClick={() => openRefundModal(b, 'account')}
+                        disabled={!hasRefundInfo}
+                    >
+                        Xem chi tiết
+                    </Button>
+                );
+            },
+        },
+
+        {
+            title: 'Lý do hủy',
+            key: 'cancelReason',
+            render: (b: Booking) =>
+                b.cancelReason ? (
+                    <Button size='small' icon={<EyeOutlined />} onClick={() => showCancelReason(b)}>
+                        Xem
+                    </Button>
+                ) : (
+                    <span className='text-xs text-gray-400'>-</span>
+                ),
+        },
+    ];
+
+    // tổng gốc của booking
+    const originalTotal = paymentBooking?.total || 0;
+
+    // voucher (nếu có)
+    const voucherDiscount = Number(
+        paymentBooking?.voucherDiscount ||
+            paymentBooking?.discountTotal ||
+            paymentBooking?.voucherSnapshot?.discountValue ||
+            0
+    );
+    const voucherCode =
+        paymentBooking?.voucherCode ||
+        paymentBooking?.voucher?.code ||
+        paymentBooking?.voucherSnapshot?.code ||
+        '';
+
+    // số tiền đã thanh toán trước (vnpay / đặt cọc)
+    const depositPaid =
+        paymentBooking && paymentBooking.depositAmount ? paymentBooking.depositAmount : 0;
+
+    // còn phải thu trước khi giảm giá hóa đơn
+    const paymentBaseTotal = getOutstandingAmount(paymentBooking);
+
+    // sau khi trừ giảm giá trên hóa đơn
+    const paymentFinalTotal = Math.max(0, paymentBaseTotal - (Number(paymentDiscount || 0) || 0));
+
+    // In hóa đơn
+    const handlePrintInvoice = () => {
+        if (!invoiceDetail) return;
+        printInvoiceMira(invoiceDetail);
+    };
+
+    const refundCustomerName =
+        selectedRefundBooking?.customerInfo?.name ||
+        selectedRefundBooking?.customerId?.name ||
+        selectedRefundBooking?.customerId?.username ||
+        'Ẩn danh';
+
+    const refundCustomerPhone =
+        selectedRefundBooking?.customerInfo?.phone ||
+        selectedRefundBooking?.customerId?.phone ||
+        '';
+
+    const refundCustomerEmail =
+        selectedRefundBooking?.customerInfo?.email ||
+        selectedRefundBooking?.customerId?.email ||
+        '';
+
+    const adminReason =
+        selectedRefundBooking?.refund?.adminReason ||
+        selectedRefundBooking?.refundAdminReason ||
+        '';
+
+    const billImage =
+        selectedRefundBooking?.refund?.billImage || selectedRefundBooking?.refundBillImage || '';
+
+    const isAccountMode = refundModalMode === 'account';
+    const isAdminMode = refundModalMode === 'admin';
+
+    const openRefundModal = (b: Booking, mode: 'account' | 'admin') => {
+        setSelectedRefundBooking(b);
+        setRefundModalMode(mode);
+        setRefundModalOpen(true);
+    };
+
+    return (
+        <div className='px-4 pb-12 space-y-8'>
+            {/* Premium Header section */}
+            <div className='flex flex-col md:flex-row md:items-center justify-between gap-6 mb-8 pt-6'>
+                <div className='relative'>
+                    <div className='absolute -left-4 -top-4 w-24 h-24 bg-blue-500/10 rounded-full blur-3xl' />
+                    <h1 className='text-3xl md:text-4xl font-black text-slate-800 dark:text-white tracking-tight flex items-center gap-4 italic'>
+                        <div className="p-3.5 bg-linear-to-br from-blue-600 to-indigo-700 rounded-3xl shadow-2xl shadow-blue-500/40 rotate-6 flex items-center justify-center border border-white/20">
+                            <FileTextOutlined className="text-white text-3xl" />
+                        </div>
+                        <span className="relative">
+                            QUẢN LÝ ĐẶT SÂN
+                            <div className="absolute -bottom-2 left-0 w-1/2 h-1.5 bg-blue-500/30 rounded-full" />
+                        </span>
+                    </h1>
+                    <p className='text-slate-500 dark:text-slate-400 mt-6 font-semibold flex items-center gap-2 text-sm md:text-base'>
+                        <span className="flex h-2.5 w-2.5 relative">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+                            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-blue-500"></span>
+                        </span>
+                        Trang quản lý đơn hàng chuyên nghiệp & tối ưu cho hệ thống
+                    </p>
+                </div>
+            </div>
+
+            {/* Premium Dashboard Stats */}
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-6">
+                {/* Tổng đơn */}
+                <div className="group bg-white dark:bg-slate-800/40 p-5 rounded-3xl border border-blue-100 dark:border-blue-500/20 shadow-xl shadow-blue-500/5 flex flex-col justify-between transition-all hover:translate-y-[-4px] hover:shadow-blue-500/10 cursor-pointer overflow-hidden relative">
+                    <div className="absolute top-0 right-0 w-20 h-20 bg-blue-500/5 rounded-full -mr-10 -mt-10 blur-2xl group-hover:bg-blue-500/10 transition-all" />
+                    <div className="flex items-center justify-between text-blue-500 dark:text-blue-400 mb-4">
+                        <span className="font-bold text-xs uppercase tracking-wider">Tổng đơn</span>
+                        <div className="p-2 bg-blue-50 dark:bg-blue-500/20 rounded-xl group-hover:bg-blue-500 group-hover:text-white transition-all">
+                            <FileTextOutlined className="text-lg" />
+                        </div>
+                    </div>
+                    <div className="text-3xl font-black text-slate-800 dark:text-white group-hover:scale-110 origin-left transition-all">{stats.total}</div>
+                </div>
+
+                {/* Chờ xác nhận */}
+                <div className="group bg-white dark:bg-slate-800/40 p-5 rounded-3xl border border-orange-100 dark:border-orange-500/20 shadow-xl shadow-orange-500/5 flex flex-col justify-between transition-all hover:translate-y-[-4px] hover:shadow-orange-500/10 cursor-pointer overflow-hidden relative">
+                    <div className="absolute top-0 right-0 w-20 h-20 bg-orange-500/5 rounded-full -mr-10 -mt-10 blur-2xl group-hover:bg-orange-500/10 transition-all" />
+                    <div className="flex items-center justify-between text-orange-600 dark:text-orange-400 mb-4">
+                        <span className="font-bold text-xs uppercase tracking-wider">Chờ xác nhận</span>
+                        <div className="p-2 bg-orange-50 dark:bg-orange-500/20 rounded-xl group-hover:bg-orange-500 group-hover:text-white transition-all">
+                            <ClockCircleOutlined className="text-lg" />
+                        </div>
+                    </div>
+                    <div className="text-3xl font-black text-slate-800 dark:text-white group-hover:scale-110 origin-left transition-all">{stats.pending}</div>
+                </div>
+
+                {/* Đã xác nhận */}
+                <div className="group bg-white dark:bg-slate-800/40 p-5 rounded-3xl border border-teal-100 dark:border-teal-500/20 shadow-xl shadow-teal-500/5 flex flex-col justify-between transition-all hover:translate-y-[-4px] hover:shadow-teal-500/10 cursor-pointer overflow-hidden relative">
+                    <div className="absolute top-0 right-0 w-20 h-20 bg-teal-500/5 rounded-full -mr-10 -mt-10 blur-2xl group-hover:bg-teal-500/10 transition-all" />
+                    <div className="flex items-center justify-between text-teal-600 dark:text-teal-400 mb-4">
+                        <span className="font-bold text-xs uppercase tracking-wider">Đã xác nhận</span>
+                        <div className="p-2 bg-teal-50 dark:bg-teal-500/20 rounded-xl group-hover:bg-teal-500 group-hover:text-white transition-all">
+                            <CheckCircleOutlined className="text-lg" />
+                        </div>
+                    </div>
+                    <div className="text-3xl font-black text-slate-800 dark:text-white group-hover:scale-110 origin-left transition-all">{stats.confirmed}</div>
+                </div>
+
+                {/* Đang sử dụng */}
+                <div className="group bg-white dark:bg-slate-800/40 p-5 rounded-3xl border border-purple-100 dark:border-purple-500/20 shadow-xl shadow-purple-500/5 flex flex-col justify-between transition-all hover:translate-y-[-4px] hover:shadow-purple-500/10 cursor-pointer overflow-hidden relative">
+                    <div className="absolute top-0 right-0 w-20 h-20 bg-purple-500/5 rounded-full -mr-10 -mt-10 blur-2xl group-hover:bg-purple-500/10 transition-all" />
+                    <div className="flex items-center justify-between text-purple-600 dark:text-purple-400 mb-4">
+                        <span className="font-bold text-xs uppercase tracking-wider">Đang sử dụng</span>
+                        <div className="p-2 bg-purple-50 dark:bg-purple-500/20 rounded-xl group-hover:bg-purple-500 group-hover:text-white transition-all">
+                            <PlaySquareOutlined className="text-lg" />
+                        </div>
+                    </div>
+                    <div className="text-3xl font-black text-slate-800 dark:text-white group-hover:scale-110 origin-left transition-all">{stats.inUse}</div>
+                </div>
+
+                {/* Hoàn thành */}
+                <div className="group bg-white dark:bg-slate-800/40 p-5 rounded-3xl border border-emerald-100 dark:border-emerald-500/20 shadow-xl shadow-emerald-500/5 flex flex-col justify-between transition-all hover:translate-y-[-4px] hover:shadow-emerald-500/10 cursor-pointer overflow-hidden relative">
+                    <div className="absolute top-0 right-0 w-20 h-20 bg-emerald-500/5 rounded-full -mr-10 -mt-10 blur-2xl group-hover:bg-emerald-500/10 transition-all" />
+                    <div className="flex items-center justify-between text-emerald-600 dark:text-emerald-400 mb-4">
+                        <span className="font-bold text-xs uppercase tracking-wider">Hoàn thành</span>
+                        <div className="p-2 bg-emerald-50 dark:bg-emerald-500/20 rounded-xl group-hover:bg-emerald-500 group-hover:text-white transition-all">
+                            <CheckOutlined className="text-lg" />
+                        </div>
+                    </div>
+                    <div className="text-3xl font-black text-slate-800 dark:text-white group-hover:scale-110 origin-left transition-all">{stats.completed}</div>
+                </div>
+
+                {/* Đã hủy */}
+                <div className="group bg-white dark:bg-slate-800/40 p-5 rounded-3xl border border-rose-100 dark:border-rose-500/20 shadow-xl shadow-rose-500/5 flex flex-col justify-between transition-all hover:translate-y-[-4px] hover:shadow-rose-500/10 cursor-pointer overflow-hidden relative">
+                    <div className="absolute top-0 right-0 w-20 h-20 bg-rose-500/5 rounded-full -mr-10 -mt-10 blur-2xl group-hover:bg-rose-500/10 transition-all" />
+                    <div className="flex items-center justify-between text-rose-500 dark:text-rose-400 mb-4">
+                        <span className="font-bold text-xs uppercase tracking-wider">Đã hủy</span>
+                        <div className="p-2 bg-rose-50 dark:bg-rose-500/20 rounded-xl group-hover:bg-rose-500 group-hover:text-white transition-all">
+                            <CloseCircleOutlined className="text-lg" />
+                        </div>
+                    </div>
+                    <div className="text-3xl font-black text-slate-800 dark:text-white group-hover:scale-110 origin-left transition-all">{stats.cancelled}</div>
+                </div>
+            </div>
+
+            <div className="bg-white dark:bg-card rounded-[2.5rem] border border-slate-100 dark:border-white/5 shadow-sm overflow-hidden p-6 transition-all">
+                <Tabs
+                    defaultActiveKey='bookings'
+                    className="premium-tabs"
+                    items={[
+                        {
+                            key: 'bookings',
+                            label: (
+                                <div className="flex items-center gap-2 px-4 py-1">
+                                    <FileTextOutlined /> <span>ĐẶT SÂN</span>
+                                </div>
+                            ),
+                            children: (
+                                <>
+                                    <div className='flex flex-wrap items-center gap-4 mb-6 p-4 bg-slate-50/50 dark:bg-white/5 rounded-3xl border border-slate-100 dark:border-white/5'>
+                                        <Input
+                                            placeholder='Tìm mã hoặc tên khách hàng...'
+                                            prefix={<SearchOutlined className="text-slate-400" />}
+                                            onChange={(e) =>
+                                                setFilters({
+                                                    ...filters,
+                                                    search: e.target.value,
+                                                })
+                                            }
+                                            className='premium-input w-full md:w-64'
+                                            allowClear
+                                        />
+                                        <Select
+                                            placeholder='Trạng thái đơn'
+                                            allowClear
+                                            onChange={(v) =>
+                                                setFilters({ ...filters, status: v || '' })
+                                            }
+                                            className='premium-select w-full md:w-48'
+                                            options={Object.entries(STATUS_LABELS).map(
+                                                ([value, label]) => ({
+                                                    value,
+                                                    label,
+                                                })
+                                            )}
+                                        />
+                                        <DatePicker
+                                            placeholder='Ngày đặt'
+                                            onChange={(v) =>
+                                                setFilters({ ...filters, date: v || null })
+                                            }
+                                            className='premium-input w-full md:w-44'
+                                        />
+                                        <button
+                                            onClick={() => {
+                                                fetchBookings();
+                                                fetchStats();
+                                            }}
+                                            className='flex items-center gap-2 px-5 py-2.5 bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-xl text-slate-600 dark:text-slate-300 font-bold text-xs hover:bg-slate-50 dark:hover:bg-white/10 transition-all active:scale-95'
+                                        >
+                                            <ReloadOutlined size={14} /> LÀM MỚI
+                                        </button>
+                                    </div>
+
+                                    <Table
+                                        rowKey='_id'
+                                        columns={bookingColumns}
+                                        dataSource={groupedBookings}
+                                        loading={loading}
+                                        pagination={{ pageSize: 6 }}
+                                        scroll={{ x: 'max-content' }}
+                                        className="premium-table"
+                                    />
+                                </>
+                            ),
+                        },
+                        {
+                            key: 'refunds',
+                            label: 'Hoàn tiền',
+                            children: (
+                                <>
+                                    <div className='flex flex-wrap gap-4 mb-4'>
+                                        <Input.Search
+                                            placeholder='Tìm mã hoặc tên khách hàng...'
+                                            onChange={(e) =>
+                                                setFilters({
+                                                    ...filters,
+                                                    search: e.target.value,
+                                                })
+                                            }
+                                            style={{ width: 220 }}
+                                        />
+                                        <Select
+                                            placeholder='Trạng thái hoàn tiền'
+                                            allowClear
+                                            value={
+                                                refundFilter === 'all' ? undefined : refundFilter
+                                            }
+                                            onChange={(v) =>
+                                                setRefundFilter((v as RefundFilter) || 'all')
+                                            }
+                                            style={{ width: 220 }}
+                                            options={[
+                                                {
+                                                    value: 'pending',
+                                                    label: 'Đang chờ xử lý hoàn tiền',
+                                                },
+                                                { value: 'processing', label: 'Đang hoàn tiền' },
+                                                {
+                                                    value: 'refunded',
+                                                    label: 'Hoàn tiền xong',
+                                                },
+                                                { value: 'rejected', label: 'Từ chối hoàn tiền' },
+                                            ]}
+                                        />
+
+                                        <DatePicker
+                                            format='DD/MM/YYYY'
+                                            placeholder='Ngày hoàn đơn'
+                                            allowClear
+                                            value={filters.date}
+                                            onChange={(v) =>
+                                                setFilters((prev) => ({
+                                                    ...prev,
+                                                    date: v || null,
+                                                }))
+                                            }
+                                            style={{ width: 180 }}
+                                        />
+
+                                        <Button
+                                            onClick={() => {
+                                                fetchBookings();
+                                                fetchStats();
+                                            }}
+                                        >
+                                            🔄 Làm mới
+                                        </Button>
+                                    </div>
+
+                                    <Table
+                                        rowKey='_id'
+                                        columns={refundColumns}
+                                        dataSource={filteredRefundBookings}
+                                        loading={loading}
+                                        pagination={{ pageSize: 6 }}
+                                        scroll={{ x: 'max-content' }}
+                                        className="premium-table"
+                                    />
+                                </>
+                            ),
+                        },
+                    ]}
+                />
+            </div>
+            {/* Modal SỬA giờ / sân */}
+            <BookingEditModal
+                open={editModalOpen}
+                booking={editingBooking}
+                bookings={bookings}
+                courts={courts}
+                onClose={() => setEditModalOpen(false)}
+                onUpdated={() => {
+                    fetchBookings();
+                    fetchStats();
+                }}
+            />
+
+            {/* Modal chọn thiết bị khi Check-in / Thêm thiết bị */}
+            <Modal
+                open={checkinModalOpen}
+                onCancel={() => setCheckinModalOpen(false)}
+                footer={null}
+                width={700}
+                centered
+                className="premium-modal-v2"
+                closeIcon={<div className="p-2 hover:bg-slate-100 dark:hover:bg-white/10 rounded-full transition-all mt-1 mr-1"><X size={18} className="text-slate-400" /></div>}
+                title={
+                    <div className="flex items-center gap-4 py-4 px-2">
+                        <div className="w-12 h-12 rounded-2xl bg-linear-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-white shadow-xl shadow-indigo-500/20 rotate-3">
+                            <PackageCheck size={24} />
+                        </div>
+                        <div className="flex flex-col">
+                            <span className="text-xl font-black text-slate-800 dark:text-white tracking-tight leading-none uppercase italic">
+                                {checkinMode === 'checkin' ? 'Check-in & Dịch vụ' : 'Thêm thiết bị / Phụ trợ'}
+                            </span>
+                            <span className="text-[10px] font-black text-indigo-500 dark:text-indigo-400 tracking-widest uppercase mt-1">
+                                Đơn hàng: #{checkinBooking?.code}
+                            </span>
+                        </div>
+                    </div>
+                }
+            >
+                {checkinBooking && (
+                    <div className="p-1 space-y-6">
+                        {/* Booking Context Card */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-slate-50 dark:bg-white/5 p-5 rounded-3xl border border-slate-100 dark:border-white/5 relative overflow-hidden">
+                            <div className="absolute top-0 right-0 w-32 h-32 bg-indigo-500/5 rounded-full blur-3xl -mr-16 -mt-16 pointer-events-none"></div>
+                            
+                            <div className="flex items-start gap-3">
+                                <div className="p-2 bg-white dark:bg-slate-800 rounded-xl shadow-sm"><User size={16} className="text-indigo-500" /></div>
+                                <div>
+                                    <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none mb-1">Khách hàng</div>
+                                    <div className="font-bold text-slate-700 dark:text-slate-200 text-sm">
+                                        {checkinBooking.customerInfo?.name || checkinBooking.customerId?.name || 'Khách vãng lai'}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="flex items-start gap-3">
+                                <div className="p-2 bg-white dark:bg-slate-800 rounded-xl shadow-sm"><MapPin size={16} className="text-emerald-500" /></div>
+                                <div>
+                                    <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none mb-1">Sân bóng</div>
+                                    <div className="font-bold text-slate-700 dark:text-slate-200 text-sm">{checkinBooking.courtId?.name || '-'}</div>
+                                </div>
+                            </div>
+
+                            <div className="md:col-span-2 flex items-start gap-3 border-t border-slate-200/50 dark:border-white/5 pt-3 mt-1">
+                                <div className="p-2 bg-white dark:bg-slate-800 rounded-xl shadow-sm"><Clock size={16} className="text-amber-500" /></div>
+                                <div>
+                                    <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none mb-1">Thời gian đặt</div>
+                                    <div className="font-bold text-slate-700 dark:text-slate-200 text-sm">
+                                        <span className="text-indigo-500">{dayjs(checkinBooking.date).format('DD/MM/YYYY')}</span>
+                                        <span className="mx-2 text-slate-300">|</span>
+                                        {Array.isArray(checkinBooking.slots) && checkinBooking.slots.length > 0
+                                            ? checkinBooking.slots.map((s) => `${s.startTime}-${s.endTime}`).join(', ')
+                                            : `${checkinBooking.startTime}-${checkinBooking.endTime}`}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Equipment Section Header */}
+                        <div className="flex items-center justify-between border-b border-slate-100 dark:border-white/5 pb-2 ml-1">
+                            <div className="flex items-center gap-2">
+                                <ShoppingBag size={18} className="text-indigo-500" />
+                                <h3 className="text-sm font-black text-slate-800 dark:text-white uppercase">Danh sách thiết bị & Dịch vụ</h3>
+                            </div>
+                        </div>
+
+                        {/* Equipment List */}
+                        {equipmentList.length === 0 ? (
+                            <div className="py-10 flex flex-col items-center justify-center text-slate-400">
+                                <Info size={40} className="mb-2 opacity-20" />
+                                <p className="text-xs font-bold uppercase tracking-widest">Không có thiết bị khả dụng</p>
+                            </div>
+                        ) : (
+                            <div className="space-y-3 max-h-[400px] overflow-y-auto no-scrollbar pr-2 -mr-2">
+                                {equipmentList.map((item) => {
+                                    const qty = equipmentQty[item.key] || 0;
+                                    const base = equipmentBaseQty[item.key] || 0;
+                                    const maxTotal = base + item.stock;
+                                    const isRent = item.mode === 'rent';
+
+                                    return (
+                                        <div 
+                                            key={item.key} 
+                                            className={`group p-4 bg-white dark:bg-slate-900 rounded-2xl border transition-all duration-300 ${qty > 0 ? 'border-indigo-400 shadow-md shadow-indigo-500/5' : 'border-slate-100 dark:border-white/5 shadow-sm'}`}
+                                        >
+                                            <div className="flex justify-between items-center">
+                                                <div className="flex-1 min-w-0">
+                                                    <div className="flex items-center gap-3 mb-1">
+                                                        <span className="font-black text-slate-800 dark:text-white text-sm truncate uppercase tracking-tight">{item.name}</span>
+                                                        <span className={`px-2 py-0.5 rounded-lg text-[9px] font-black uppercase ${isRent ? 'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-100 dark:border-indigo-500/20' : 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-100 dark:border-emerald-500/20'}`}>
+                                                            {isRent ? 'Cho thuê' : 'Bán'}
+                                                        </span>
+                                                    </div>
+                                                    <div className="flex items-center gap-4">
+                                                        <div className="text-[11px] font-bold text-slate-400 flex items-center gap-1">
+                                                            Giá: <span className="text-slate-600 dark:text-slate-200">{formatVND(item.price)}/{item.unit || 'cái'}</span>
+                                                        </div>
+                                                        <div className={`text-[11px] font-bold ${item.stock <= 5 ? 'text-rose-500' : 'text-slate-400'}`}>
+                                                            Kho: {item.stock} {item.unit || 'cái'}
+                                                        </div>
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex items-center bg-slate-50 dark:bg-white/5 p-1 rounded-xl border border-slate-100 dark:border-white/5 scale-95 md:scale-100">
+                                                    <button
+                                                        onClick={() => changeEquipmentQty(item.key, -1, item.stock)}
+                                                        disabled={qty <= base}
+                                                        className="w-8 h-8 rounded-lg flex items-center justify-center bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 shadow-sm border border-slate-100 dark:border-white/10 hover:bg-rose-50 hover:text-rose-500 disabled:opacity-30 disabled:pointer-events-none transition-all"
+                                                    >
+                                                        <Minus size={14} />
+                                                    </button>
+                                                    <div className="min-w-[40px] text-center font-black text-sm text-slate-700 dark:text-white">
+                                                        {qty}
+                                                    </div>
+                                                    <button
+                                                        onClick={() => changeEquipmentQty(item.key, 1, item.stock)}
+                                                        disabled={qty >= maxTotal}
+                                                        className="w-8 h-8 rounded-lg flex items-center justify-center bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 shadow-sm border border-slate-100 dark:border-white/10 hover:bg-indigo-50 hover:text-indigo-500 disabled:opacity-30 disabled:pointer-events-none transition-all"
+                                                    >
+                                                        <Plus size={14} />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+
+                        {/* Summary Footer Dashboard */}
+                        <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-stretch pt-4">
+                            <div className="md:col-span-7 flex flex-col justify-center">
+                                <div className="p-4 bg-amber-50 dark:bg-amber-500/5 rounded-2xl border border-amber-200 dark:border-amber-500/20 flex gap-3 items-start">
+                                    <div className="p-1.5 bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 rounded-lg shrink-0"><Info size={16} /></div>
+                                    <p className="text-[11px] text-amber-700 dark:text-amber-400/70 font-semibold leading-relaxed">
+                                        {checkinMode === 'checkin' 
+                                            ? 'Tổng tiền thiết bị sẽ được cộng vào hóa đơn cuối cùng khi khách trả sân.' 
+                                            : 'Thiết bị thêm mới sẽ được cập nhật trực tiếp vào đơn đặt sân hiện tại.'}
+                                    </p>
+                                </div>
+                            </div>
+                            
+                            <div className="md:col-span-5 bg-slate-900 dark:bg-indigo-950/40 rounded-3xl p-5 text-white shadow-xl relative overflow-hidden flex flex-col justify-between">
+                                <div className="absolute top-0 right-0 w-24 h-24 bg-indigo-500/10 rounded-full blur-2xl -mr-12 -mt-12"></div>
+                                <div>
+                                    <div className="flex items-center gap-2 mb-2 text-slate-400">
+                                        <CreditCard size={14} />
+                                        <span className="text-[10px] font-black uppercase tracking-widest">
+                                            {checkinMode === 'checkin' ? 'Phí dịch vụ' : 'Phí thêm lần này'}
+                                        </span>
+                                    </div>
+                                    <div className="flex justify-between items-end">
+                                        <div className="text-2xl font-black font-mono tracking-tighter">{formatVND(addedEquipmentTotal)}</div>
+                                        <ChevronRight size={20} className="text-indigo-500 animate-pulse mb-1" />
+                                    </div>
+                                </div>
+
+                                {checkinMode === 'add_equipment' && (
+                                    <div className="mt-3 pt-3 border-t border-white/10 flex justify-between items-center">
+                                        <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">Tổng sau khi thêm</span>
+                                        <span className="text-xs font-bold text-emerald-400 font-mono">{formatVND(newEquipmentTotal)}</span>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Action Buttons */}
+                        <div className="flex items-center justify-end gap-3 pt-4">
+                            <button
+                                onClick={() => setCheckinModalOpen(false)}
+                                className="px-6 py-2.5 text-xs font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest hover:text-rose-500 dark:hover:text-rose-400 transition-all active:scale-95"
+                            >
+                                Hủy bỏ
+                            </button>
+                            <button
+                                onClick={handleConfirmCheckin}
+                                className="flex items-center gap-2 px-8 py-3 bg-linear-to-r from-indigo-600 to-violet-700 text-white rounded-2xl font-black text-xs uppercase tracking-widest shadow-xl shadow-indigo-500/30 hover:scale-[1.02] active:scale-95 transition-all"
+                            >
+                                {checkinMode === 'checkin' ? 'Xác nhận Check-in' : 'Cập nhật dịch vụ'} <ChevronRight size={14} />
+                            </button>
+                        </div>
+                    </div>
+                )}
+            </Modal>
+
+            {/* Modal hiển thị thông tin hoàn tiền / chi tiết admin */}
+            <Modal
+                centered
+                open={refundModalOpen}
+                onCancel={() => {
+                    setRefundModalOpen(false);
+                    setSelectedRefundBooking(null);
+                }}
+                footer={null}
+                maskStyle={{ backgroundColor: 'rgba(0,0,0,0.25)' }}
+                title={
+                    selectedRefundBooking
+                        ? isAdminMode
+                            ? `Chi tiết hoàn tiền - ${selectedRefundBooking.code}`
+                            : `Thông tin hoàn tiền - ${selectedRefundBooking.code}`
+                        : 'Thông tin hoàn tiền'
+                }
+            >
+                {selectedRefundBooking ? (
+                    <div className='space-y-5'>
+                        {/* Thông tin khách hàng */}
+                        <div className='p-4 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700/60 shadow-xs'>
+                            <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">Thông tin khách hàng</h4>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-y-2 gap-x-4 text-[13px]">
+                                <div className="flex flex-col">
+                                    <span className='text-slate-500 dark:text-slate-400 text-[11px] uppercase tracking-wider font-semibold mb-0.5'>Họ tên</span>
+                                    <span className="font-bold text-slate-800 dark:text-slate-200">{refundCustomerName}</span>
+                                </div>
+                                {refundCustomerPhone && (
+                                    <div className="flex flex-col">
+                                        <span className='text-slate-500 dark:text-slate-400 text-[11px] uppercase tracking-wider font-semibold mb-0.5'>Số điện thoại</span>
+                                        <span className="font-medium text-slate-800 dark:text-slate-200">{refundCustomerPhone}</span>
+                                    </div>
+                                )}
+                                {refundCustomerEmail && (
+                                    <div className="flex flex-col mt-1 md:mt-0 md:col-span-2">
+                                        <span className='text-slate-500 dark:text-slate-400 text-[11px] uppercase tracking-wider font-semibold mb-0.5'>Email</span>
+                                        <span className="font-medium text-slate-800 dark:text-slate-200 truncate">{refundCustomerEmail}</span>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Thông tin nhận tiền hoàn */}
+                        {isAccountMode && (
+                            <div className='p-4 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700/60 shadow-xs'>
+                                <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-4">Thông tin nhận tiền hoàn</h4>
+                                <div className='space-y-4'>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                        <div>
+                                            <div className='text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-bold mb-1.5'>Ngân hàng</div>
+                                            <Input
+                                                readOnly
+                                                className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded-lg hover:border-indigo-400 focus:border-indigo-500 transition-colors cursor-default"
+                                                value={selectedRefundBooking.refundBankName || ''}
+                                            />
+                                        </div>
+                                        <div>
+                                            <div className='text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-bold mb-1.5'>Số tài khoản</div>
+                                            <Input
+                                                readOnly
+                                                className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-mono rounded-lg hover:border-indigo-400 focus:border-indigo-500 transition-colors cursor-default"
+                                                value={selectedRefundBooking.refundAccountNumber || ''}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div>
+                                        <div className='text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-bold mb-1.5'>
+                                            Tên chủ tài khoản
+                                        </div>
+                                        <Input
+                                            readOnly
+                                            className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-bold uppercase rounded-lg hover:border-indigo-400 focus:border-indigo-500 transition-colors cursor-default"
+                                            value={selectedRefundBooking.refundAccountName || ''}
+                                        />
+                                    </div>
+
+                                    <div>
+                                        <div className='text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-bold mb-1.5'>
+                                            Ghi chú thêm từ khách
+                                        </div>
+                                        <TextArea
+                                            readOnly
+                                            className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-300 rounded-lg hover:border-indigo-400 focus:border-indigo-500 transition-colors cursor-default"
+                                            autoSize={{ minRows: 2, maxRows: 4 }}
+                                            value={selectedRefundBooking.refundNote || 'Không có ghi chú'}
+                                        />
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {isAdminMode && (adminReason || billImage) && (
+                            <div className='p-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 space-y-4'>
+                                <div className='text-xs font-bold text-slate-400 uppercase tracking-widest'>
+                                    Thông tin xử lý (Admin)
+                                </div>
+
+                                {adminReason && (
+                                    <div>
+                                        <div className='text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-bold mb-1.5'>
+                                            Ghi chú / Lý do
+                                        </div>
+                                        <TextArea
+                                            readOnly
+                                            className="bg-slate-50 dark:bg-slate-900/50 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-300 rounded-lg cursor-default"
+                                            autoSize={{ minRows: 2, maxRows: 5 }}
+                                            value={adminReason}
+                                        />
+                                    </div>
+                                )}
+
+                                {billImage && (
+                                    <div>
+                                        <div className='text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-bold mb-1.5 flex justify-between items-center'>
+                                            <span>Ảnh bill / Chứng từ</span>
+                                            <a
+                                                href={billImage}
+                                                target='_blank'
+                                                rel='noreferrer'
+                                                className='text-[10px] text-indigo-500 hover:text-indigo-400 underline lowercase tracking-normal'
+                                            >
+                                                Mở tab mới
+                                            </a>
+                                        </div>
+                                        <div className='mt-2 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-black/5 dark:bg-white/5'>
+                                            <img
+                                                src={billImage}
+                                                alt='Bill hoàn tiền'
+                                                className='max-h-60 w-full object-contain'
+                                            />
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                ) : null}
+            </Modal>
+
+            {/* Modal TẠO HÓA ĐƠN THANH TOÁN */}
+            <Modal
+                open={paymentModalOpen}
+                onCancel={() => setPaymentModalOpen(false)}
+                title={
+                    paymentBooking
+                        ? `Tạo hóa đơn thanh toán cho đơn ${paymentBooking.code}`
+                        : 'Tạo hóa đơn thanh toán'
+                }
+                okText='Xác nhận thanh toán'
+                cancelText='Hủy'
+                onOk={handleConfirmPayment}
+                okButtonProps={{ loading: paymentLoading }}
+                width={720}
+                centered
+                bodyStyle={{ padding: 24 }}
+            >
+                {paymentBooking && (
+                    <Form
+                        form={paymentForm}
+                        layout='vertical'
+                        onValuesChange={(_, all) =>
+                            setPaymentDiscount(Number(all.discount || 0) || 0)
+                        }
+                    >
+                        <Card
+                            size='small'
+                            style={{ marginBottom: 16, borderRadius: 10 }}
+                            bodyStyle={{ padding: 16 }}
+                        >
+                            <div className='flex justify-between gap-4'>
+                                <div className='flex-1'>
+                                    <div className='text-xs text-gray-500 mb-1'>Khách hàng</div>
+                                    <div className='font-semibold text-base'>
+                                        {paymentBooking.customerInfo?.name ||
+                                            paymentBooking.customerId?.name ||
+                                            paymentBooking.customerId?.username ||
+                                            'Khách lẻ'}
+                                    </div>
+                                    {(paymentBooking.customerInfo?.phone ||
+                                        paymentBooking.customerId?.phone) && (
+                                        <div className='text-xs text-gray-500'>
+                                            SĐT:{' '}
+                                            {paymentBooking.customerInfo?.phone ||
+                                                paymentBooking.customerId?.phone}
+                                        </div>
+                                    )}
+                                    {(paymentBooking.customerInfo?.email ||
+                                        paymentBooking.customerId?.email) && (
+                                        <div className='text-xs text-gray-500'>
+                                            Email:{' '}
+                                            {paymentBooking.customerInfo?.email ||
+                                                paymentBooking.customerId?.email}
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div className='w-px bg-gray-200 mx-2' />
+
+                                <div className='flex-1 text-right text-xs'>
+                                    <div className='text-gray-500 mb-1'>
+                                        Mã đặt sân:{' '}
+                                        <span className='font-semibold text-black'>
+                                            {paymentBooking.code}
+                                        </span>
+                                    </div>
+                                    <div>
+                                        <span className='text-gray-500'>Sân: </span>
+                                        <span className='font-medium'>
+                                            {paymentBooking.courtId?.name || '—'}
+                                        </span>
+                                    </div>
+                                    <div>
+                                        <span className='text-gray-500'>Ngày chơi: </span>
+                                        <span className='font-medium'>
+                                            {dayjs(paymentBooking.date).format('DD/MM/YYYY')}
+                                        </span>
+                                    </div>
+                                    <div>
+                                        <span className='text-gray-500'>Khung giờ: </span>
+                                        <span className='font-medium'>
+                                            {paymentBooking.startTime} - {paymentBooking.endTime}
+                                        </span>
+                                    </div>
+                                </div>
+                            </div>
+                        </Card>
+
+                        <Card
+                            size='small'
+                            style={{
+                                marginBottom: 16,
+                                borderRadius: 10,
+                                background: '#fafafa',
+                            }}
+                            bodyStyle={{ padding: 16 }}
+                        >
+                            <div className='flex justify-between items-center mb-2'>
+                                <div className='font-semibold text-sm'>Chi tiết thanh toán</div>
+                                <div className='text-xs text-gray-400'>
+                                    Số liệu tính theo thời điểm thanh toán
+                                </div>
+                            </div>
+
+                            <div className='flex justify-between text-sm mb-1'>
+                                <span>Tiền sân</span>
+                                <span className='font-medium'>
+                                    {formatVND(
+                                        paymentBooking.fieldAmount ?? paymentBooking.total ?? 0
+                                    )}
+                                </span>
+                            </div>
+
+                            <div className='flex justify-between text-sm mb-1'>
+                                <span>Tiền thiết bị</span>
+                                <span className='font-medium'>
+                                    {formatVND(paymentBooking.equipmentTotal ?? 0)}
+                                </span>
+                            </div>
+
+                            {voucherDiscount > 0 && (
+                                <div className='flex justify-between text-sm mb-1'>
+                                    <span className='text-emerald-600'>
+                                        Giảm giá voucher{voucherCode ? ` (${voucherCode})` : ''}
+                                    </span>
+                                    <span className='text-emerald-600 font-medium'>
+                                        - {formatVND(voucherDiscount)}
+                                    </span>
+                                </div>
+                            )}
+
+                            <div className='border-t border-dashed border-gray-300 mt-3 pt-2 flex justify-between text-sm'>
+                                <span>Tổng cộng</span>
+                                <span className='font-semibold'>{formatVND(originalTotal)}</span>
+                            </div>
+
+                            {depositPaid > 0 && (
+                                <div className='flex justify-between text-xs mt-1 text-gray-500'>
+                                    <span>
+                                        Đã thanh toán trước (
+                                        {(paymentBooking.depositMethod || 'vnpay').toUpperCase()} )
+                                    </span>
+                                    <span>- {formatVND(depositPaid)}</span>
+                                </div>
+                            )}
+
+                            <div className='flex justify-between text-sm font-semibold mt-1'>
+                                <span>Còn phải thu (trước giảm giá)</span>
+                                <span className='text-blue-600'>{formatVND(paymentBaseTotal)}</span>
+                            </div>
+                        </Card>
+
+                        <Row gutter={16}>
+                            <Col span={8}>
+                                <Form.Item
+                                    name='discount'
+                                    label='Giảm giá (VND)'
+                                    rules={[
+                                        {
+                                            type: 'number',
+                                            transform: (v) => Number(v),
+                                            min: 0,
+                                            message: 'Giảm giá phải ≥ 0',
+                                        },
+                                    ]}
+                                >
+                                    <Input
+                                        type='number'
+                                        min={0}
+                                        placeholder='0'
+                                        onFocus={(e) => e.target.select()}
+                                    />
+                                </Form.Item>
+                            </Col>
+                            <Col span={16}>
+                                <Form.Item name='discountReason' label='Lý do giảm giá'>
+                                    <Input placeholder='VD: Khách VIP, khuyến mãi...' />
+                                </Form.Item>
+                            </Col>
+                        </Row>
+
+                        <Row gutter={16}>
+                            <Col span={12}>
+                                <Form.Item
+                                    name='method'
+                                    label='Phương thức thanh toán'
+                                    rules={[
+                                        { required: true, message: 'Vui lòng chọn phương thức!' },
+                                    ]}
+                                >
+                                    <Select
+                                        placeholder='Chọn phương thức'
+                                        options={[
+                                            { value: 'cash', label: 'Tiền mặt' },
+                                            { value: 'transfer', label: 'Chuyển khoản' },
+                                        ]}
+                                        onChange={handleMethodChange}
+                                    />
+                                </Form.Item>
+                            </Col>
+                            <Col span={12}>
+                                <Form.Item name='receivedAmount' label='Tiền khách đưa (VND)'>
+                                    <Input type='number' min={0} placeholder='VD: 250000' />
+                                </Form.Item>
+                            </Col>
+                        </Row>
+
+
+
+                        <Card
+                            size='small'
+                            style={{ marginTop: 8, borderRadius: 10 }}
+                            bodyStyle={{ padding: 16 }}
+                        >
+                            <div className='flex justify-between items-center'>
+                                <div>
+                                    <div className='text-xs text-gray-500'>Tổng thanh toán</div>
+                                    <div className='text-[22px] font-bold text-blue-600 leading-tight'>
+                                        {formatVND(paymentFinalTotal)}
+                                    </div>
+                                </div>
+                                <div className='text-xs text-gray-500 text-right'>
+                                    Số tiền sau khi trừ giảm giá trên hóa đơn (nếu có)
+                                </div>
+                            </div>
+                        </Card>
+                    </Form>
+                )}
+            </Modal>
+
+            {/* Modal XEM HÓA ĐƠN */}
+            <Modal
+                open={invoiceModalOpen}
+                onCancel={() => {
+                    setInvoiceModalOpen(false);
+                    setInvoiceDetail(null);
+                }}
+                width={720}
+                centered
+                title={
+                    invoiceDetail?.invoice
+                        ? `Hóa đơn - ${invoiceDetail.invoice.code}`
+                        : 'Chi tiết hóa đơn'
+                }
+                bodyStyle={{ padding: 24, maxHeight: '70vh', overflowY: 'auto' }}
+                footer={[
+                    <Button
+                        key='close'
+                        onClick={() => {
+                            setInvoiceModalOpen(false);
+                            setInvoiceDetail(null);
+                        }}
+                    >
+                        Đóng
+                    </Button>,
+                    <Button key='print' type='primary' onClick={handlePrintInvoice}>
+                        In hóa đơn
+                    </Button>,
+                ]}
+            >
+                {invoiceLoading ? (
+                    <div className='flex justify-center py-10'>
+                        <Spin />
+                    </div>
+                ) : invoiceDetail?.invoice ? (
+                    (() => {
+                        const inv = invoiceDetail.invoice;
+                        const items = invoiceDetail.items || [];
+                        const booking = inv.bookingId || {};
+                        const customer =
+                            inv.customerId || booking.customerId || booking.customerInfo || {};
+                        const methodLabel = PAYMENT_METHOD_TEXT[inv.method] || inv.method || '—';
+
+                        // gộp item trùng nhau (name + mode + price + unit)
+                        const map: Record<string, any> = {};
+                        items.forEach((it: any) => {
+                            const key = `${it.name || ''}_${it.mode || ''}_${it.price || 0}_${
+                                it.unit || ''
+                            }`;
+                            if (map[key]) {
+                                map[key].qty += it.qty || 0;
+                                map[key].subtotal += it.subtotal || (it.qty || 0) * (it.price || 0);
+                            } else {
+                                map[key] = {
+                                    ...it,
+                                    qty: it.qty || 0,
+                                    subtotal: it.subtotal || (it.qty || 0) * (it.price || 0),
+                                };
+                            }
+                        });
+                        const mergedItems = Object.values(map);
+
+                        const fieldAmount = booking.fieldAmount ?? booking.total ?? 0;
+                        const equipmentTotal = booking.equipmentTotal ?? 0;
+                        const voucherDiscount =
+                            booking.voucherDiscount ?? booking.discountTotal ?? 0;
+                        const subtotalBeforeDiscount = fieldAmount + equipmentTotal;
+                        const bookingTotal =
+                            booking.total ?? subtotalBeforeDiscount - voucherDiscount;
+                        const depositPaidInv = Number(booking.depositAmount ?? 0);
+                        // tính số đã thanh toán trước HOÀN TOÀN TRƯỚC HÓA ĐƠN này
+                        const depositPaidBefore = Math.max(
+                            0,
+                            depositPaidInv - Number(inv.total || 0)
+                        );
+                        const alreadyPaidTotal = Number(inv.total || 0) + depositPaidBefore;
+
+                        return (
+                            <div ref={invoicePrintRef} className='bg-white rounded-xl border border-slate-100 shadow-sm overflow-hidden mb-2 relative'>
+                                {/* Top accent bar */}
+                                <div className="h-2 w-full bg-linear-to-r from-emerald-400 to-teal-500"></div>
+                                
+                                <div className="p-6 md:p-8">
+                                    {/* Header Section */}
+                                    <div className='flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-8'>
+                                        <div>
+                                            <div className="flex items-center gap-3 mb-1">
+                                                <h1 className='text-2xl font-black text-slate-800 tracking-tight uppercase'>Hóa đơn</h1>
+                                                <Tag color='green' className="m-0 border-emerald-200 bg-emerald-50 text-emerald-700 rounded-md font-bold">Đã thanh toán</Tag>
+                                            </div>
+                                            <p className='text-sm text-slate-500 font-medium'>
+                                                Mã HĐ: <span className="text-slate-700">{inv.code}</span>
+                                            </p>
+                                            {booking.code && (
+                                                <p className='text-xs text-slate-400 mt-0.5'>
+                                                    Đơn đặt sân: #{booking.code}
+                                                </p>
+                                            )}
+                                        </div>
+                                        <div className="text-left md:text-right text-sm text-slate-600">
+                                            <p>Ngày lập: <span className="font-semibold text-slate-800">{dayjs(inv.createdAt || inv.paidAt).format('DD/MM/YYYY HH:mm')}</span></p>
+                                            <p className="mt-1">Hình thức: <span className="font-semibold text-slate-800 uppercase text-xs tracking-wider bg-slate-100 px-2 py-0.5 rounded">{methodLabel}</span></p>
+                                        </div>
+                                    </div>
+
+                                    {/* Customer & Booking Info Grid */}
+                                    <div className='grid grid-cols-1 md:grid-cols-2 gap-6 bg-slate-50/50 p-5 rounded-xl border border-slate-100 mb-6'>
+                                        <div>
+                                            <h3 className='text-xs font-bold text-slate-400 uppercase tracking-widest mb-3'>Thông tin khách hàng</h3>
+                                            <div className='space-y-2 text-sm'>
+                                                <div className='flex justify-between md:justify-start md:gap-4'>
+                                                    <span className='text-slate-500 w-20'>Họ tên:</span>
+                                                    <span className='font-semibold text-slate-800'>{customer.name || customer.username || 'Khách lẻ'}</span>
+                                                </div>
+                                                {customer.phone && (
+                                                    <div className='flex justify-between md:justify-start md:gap-4'>
+                                                        <span className='text-slate-500 w-20'>SĐT:</span>
+                                                        <span className="text-slate-800">{customer.phone}</span>
+                                                    </div>
+                                                )}
+                                                {customer.email && (
+                                                    <div className='flex justify-between md:justify-start md:gap-4'>
+                                                        <span className='text-slate-500 w-20'>Email:</span>
+                                                        <span className="text-slate-800 truncate max-w-[150px]" title={customer.email}>{customer.email}</span>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+                                        <div>
+                                            <h3 className='text-xs font-bold text-slate-400 uppercase tracking-widest mb-3'>Chi tiết đặt sân</h3>
+                                            <div className='space-y-2 text-sm'>
+                                                <div className='flex justify-between md:justify-start md:gap-4'>
+                                                    <span className='text-slate-500 w-16'>Sân:</span>
+                                                    <span className='font-semibold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md'>{booking.courtId?.name || '—'}</span>
+                                                </div>
+                                                <div className='flex justify-between md:justify-start md:gap-4'>
+                                                    <span className='text-slate-500 w-16'>Ngày:</span>
+                                                    <span className='text-slate-800 font-medium'>{booking.date ? dayjs(booking.date).format('DD/MM/YYYY') : '—'}</span>
+                                                </div>
+                                                <div className='flex justify-between md:justify-start md:gap-4'>
+                                                    <span className='text-slate-500 w-16'>Giờ:</span>
+                                                    <span className='text-slate-800 font-medium'>
+                                                        {Array.isArray(booking.slots) && booking.slots.length > 0
+                                                            ? booking.slots.map((s: any) => `${s.startTime} - ${s.endTime}`).join(', ')
+                                                            : `${booking.startTime} - ${booking.endTime}`}
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {/* Items Table */}
+                                    <div className="mb-6 border border-slate-100 rounded-xl overflow-hidden shadow-xs">
+                                        <div className="bg-slate-50 px-4 py-3 border-b border-slate-100 flex justify-between items-center text-xs font-bold text-slate-500 uppercase tracking-widest">
+                                            <span>Hạng mục / Thiết bị</span>
+                                            <span>Thành tiền</span>
+                                        </div>
+                                        <div className="p-4 space-y-3">
+                                            {mergedItems.length > 0 ? (
+                                                mergedItems.map((it: any, idx: number) => {
+                                                    const modeText = getModeText(it.mode);
+                                                    return (
+                                                        <div key={`${it._id || it.name || 'item'}_${idx}`} className='flex justify-between items-center group'>
+                                                            <div>
+                                                                <div className='font-semibold text-slate-800 flex items-center gap-2'>
+                                                                    <span>{it.name || 'Hạng mục'}</span>
+                                                                    {modeText && (
+                                                                        <span className={`text-[10px] px-1.5 py-0.5 rounded-sm font-bold uppercase tracking-wider ${it.mode === 'sell' ? 'bg-indigo-50 text-indigo-600' : 'bg-blue-50 text-blue-600'}`}>
+                                                                            {modeText}
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                                <div className='text-xs text-slate-500 mt-0.5'>
+                                                                    {formatVND(it.price)} x {it.qty} {it.unit || ''}
+                                                                </div>
+                                                            </div>
+                                                            <div className='font-bold text-slate-700'>
+                                                                {formatVND(it.subtotal || (it.qty || 0) * (it.price || 0))}
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })
+                                            ) : (
+                                                <div className="text-center text-xs text-slate-400 py-2">Không sử dụng thiết bị thêm</div>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    {/* Cost breakdown */}
+                                    <div className="flex flex-col md:flex-row justify-end text-sm">
+                                        <div className="w-full md:w-2/3 lg:w-[55%] space-y-2">
+                                            <div className='flex justify-between items-center py-1'>
+                                                <span className="text-slate-600">Tiền sân</span>
+                                                <span className='font-medium text-slate-800'>{formatVND(fieldAmount)}</span>
+                                            </div>
+                                            <div className='flex justify-between items-center py-1 border-b border-dashed border-slate-200 pb-3'>
+                                                <span className="text-slate-600">Tiền thiết bị</span>
+                                                <span className='font-medium text-slate-800'>{formatVND(equipmentTotal)}</span>
+                                            </div>
+                                            
+                                            <div className='flex justify-between items-center py-2'>
+                                                <span className="text-slate-800 font-semibold uppercase text-xs tracking-wider">Tổng cộng</span>
+                                                <span className='font-bold text-slate-800 text-base'>
+                                                    {formatVND(subtotalBeforeDiscount)}
+                                                </span>
+                                            </div>
+
+                                            {voucherDiscount > 0 && booking.voucherCode && (
+                                                <div className='flex justify-between items-center text-emerald-600 bg-emerald-50/50 px-2 py-1 rounded'>
+                                                    <span>Mã giảm giá ({booking.voucherCode})</span>
+                                                    <span className='font-medium'>- {formatVND(voucherDiscount)}</span>
+                                                </div>
+                                            )}
+
+                                            {depositPaidBefore > 0 && (
+                                                <div className='flex justify-between items-center text-indigo-600 bg-indigo-50/50 px-2 py-1 rounded'>
+                                                    <span>Đã thanh toán trước (Cọc)</span>
+                                                    <span className='font-medium'>- {formatVND(depositPaidBefore)}</span>
+                                                </div>
+                                            )}
+
+                                            {inv.discount > 0 && (
+                                                <div className='flex justify-between items-center text-rose-600 bg-rose-50/50 px-2 py-1 rounded'>
+                                                    <span>Giảm giá thêm (Admin)</span>
+                                                    <span className='font-medium'>- {formatVND(inv.discount)}</span>
+                                                </div>
+                                            )}
+
+                                            <div className='w-full border-t-2 border-slate-800 my-3'></div>
+
+                                            <div className='flex justify-between items-center bg-slate-800 text-white rounded-xl p-4 shadow-lg relative overflow-hidden'>
+                                                <div className="absolute -right-6 -bottom-6 opacity-10">
+                                                    <FileTextOutlined style={{ fontSize: 80 }} />
+                                                </div>
+                                                <div className="relative z-10">
+                                                    <span className="block text-xs text-slate-300 font-bold uppercase tracking-widest">Khách thanh toán</span>
+                                                    <span className="block text-[10px] text-slate-400 mt-1 opacity-80">(Chỉ tính hóa đơn này)</span>
+                                                </div>
+                                                <span className='text-3xl font-black font-mono tracking-tighter text-emerald-400 relative z-10'>
+                                                    {formatVND(inv.total)}
+                                                </span>
+                                            </div>
+
+                                            <div className="text-right mt-3 text-xs font-semibold text-emerald-600 flex items-center justify-end gap-1.5">
+                                                <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.8)]"></div>
+                                                TỔNG ĐÃ THU: {formatVND(alreadyPaidTotal)}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    
+                                    {/* Footer / Watermark */}
+                                    <div className="mt-12 text-center text-[10px] text-slate-300 uppercase tracking-[0.2em] font-bold flex items-center justify-between before:flex-1 before:border-t before:border-slate-100 before:mr-4 after:flex-1 after:border-t after:border-slate-100 after:ml-4 pb-2">
+                                        Cảm ơn quý khách
+                                    </div>
+                                </div>
+                            </div>
+                        );
+                    })()
+                ) : (
+                    <div className='text-center text-sm text-gray-500'>
+                        Không có dữ liệu hóa đơn.
+                    </div>
+                )}
+            </Modal>
+
+            {/* Modal NHẬP LÝ DO TỪ CHỐI HOÀN TIỀN */}
+            <Modal
+                centered
+                open={rejectModal.open}
+                onCancel={() => setRejectModal({ open: false, booking: null })}
+                onOk={submitRejectRefund}
+                okText='Xác nhận từ chối'
+                cancelText='Hủy'
+                title={
+                    rejectModal.booking
+                        ? `Từ chối hoàn tiền - ${rejectModal.booking.code}`
+                        : 'Từ chối hoàn tiền'
+                }
+            >
+                <p className='mb-2 text-sm text-gray-600'>
+                    Lý do này sẽ được hiển thị cho khách hàng ở trang &quot;Đơn của tôi&quot;.
+                </p>
+                <TextArea
+                    rows={4}
+                    value={rejectReason}
+                    onChange={(e) => setRejectReason(e.target.value)}
+                    placeholder='VD: Đơn đã quá hạn hoàn tiền, khách sử dụng dịch vụ đầy đủ...'
+                />
+            </Modal>
+
+            {/* Modal UPLOAD ẢNH BILL HOÀN TIỀN */}
+            <Modal
+                centered
+                open={billModal.open}
+                onCancel={() => {
+                    setBillModal({ open: false, booking: null });
+                    setBillFileList([]);
+                }}
+                onOk={submitCompleteRefund}
+                okText='Xác nhận đã hoàn tiền'
+                cancelText='Hủy'
+                okButtonProps={{ loading: billUploading }}
+                title={
+                    billModal.booking
+                        ? `Xác nhận hoàn tiền - ${billModal.booking.code}`
+                        : 'Xác nhận hoàn tiền'
+                }
+            >
+                <p className='mb-2 text-sm text-gray-600'>
+                    Chọn ảnh hoá đơn / bill hoàn tiền (sau khi chuyển khoản cho khách). Ảnh này sẽ
+                    hiển thị cho khách hàng khi xem chi tiết đơn hoàn tiền.
+                </p>
+                <Upload
+                    listType='picture'
+                    maxCount={1}
+                    fileList={billFileList}
+                    beforeUpload={() => false}
+                    onChange={({ fileList }) => setBillFileList(fileList)}
+                    accept='image/*'
+                >
+                    <Button icon={<UploadOutlined />}>Chọn ảnh bill</Button>
+                </Upload>
+                {billFileList.length > 0 && (
+                    <p className='mt-2 text-xs text-gray-500'>Đã chọn: {billFileList[0].name}</p>
+                )}
+            </Modal>
+
+            {/* Modal CHI TIẾT ĐƠN đang sử dụng (thiết bị) */}
+            <Modal
+                centered
+                open={detailModalOpen}
+                onCancel={() => {
+                    setDetailModalOpen(false);
+                    setDetailData(null);
+                }}
+                footer={null}
+                width={700}
+                title={
+                    detailData?.booking
+                        ? `Chi tiết đơn ${detailData.booking.code}`
+                        : 'Chi tiết đơn đặt sân'
+                }
+            >
+                {detailLoading ? (
+                    <div className='flex justify-center py-8'>
+                        <Spin />
+                    </div>
+                ) : detailData?.booking ? (
+                    <div className='space-y-4'>
+                        <Card size='small' bodyStyle={{ padding: 12 }}>
+                            <div className='grid grid-cols-1 md:grid-cols-2 gap-2 text-sm'>
+                                <div>
+                                    <div>
+                                        <span className='text-gray-500'>Khách hàng: </span>
+                                        <b>
+                                            {detailData.booking.customerInfo?.name ||
+                                                detailData.booking.customerId?.name ||
+                                                detailData.booking.customerId?.username ||
+                                                'Khách lẻ'}
+                                        </b>
+                                    </div>
+                                    {detailData.booking.customerInfo?.phone ||
+                                    detailData.booking.customerId?.phone ? (
+                                        <div>
+                                            <span className='text-gray-500'>SĐT: </span>
+                                            {detailData.booking.customerInfo?.phone ||
+                                                detailData.booking.customerId?.phone}
+                                        </div>
+                                    ) : null}
+                                </div>
+                                <div>
+                                    <div>
+                                        <span className='text-gray-500'>Sân: </span>
+                                        <b>{detailData.booking.courtId?.name || '-'}</b>
+                                    </div>
+                                    <div>
+                                        <span className='text-gray-500'>Ngày: </span>
+                                        {dayjs(detailData.booking.date).format('DD/MM/YYYY')}
+                                    </div>
+                                    <div>
+                                        <span className='text-gray-500'>Giờ: </span>
+                                        {detailData.booking.startTime} -{' '}
+                                        {detailData.booking.endTime}
+                                    </div>
+                                </div>
+                            </div>
+                        </Card>
+
+                        <Card size='small' title='Thiết bị đã thêm' bodyStyle={{ padding: 12 }}>
+                            {detailData.items && detailData.items.length > 0 ? (
+                                <Table
+                                    size='small'
+                                    rowKey={(record) => `${record.name}_${record.mode}`}
+                                    pagination={false}
+                                    dataSource={mergedDetailItems}
+                                    columns={[
+                                        {
+                                            title: 'Thiết bị',
+                                            dataIndex: 'name',
+                                            key: 'name',
+                                        },
+                                        {
+                                            title: 'Loại',
+                                            dataIndex: 'mode',
+                                            key: 'mode',
+                                            render: (m: 'rent' | 'sell') =>
+                                                m === 'rent' ? 'Thuê' : 'Bán',
+                                        },
+                                        {
+                                            title: 'SL',
+                                            dataIndex: 'qty',
+                                            key: 'qty',
+                                            width: 70,
+                                        },
+                                        {
+                                            title: 'Đơn giá',
+                                            dataIndex: 'price',
+                                            key: 'price',
+                                            render: (v: number) => formatVND(v),
+                                        },
+                                        {
+                                            title: 'Thành tiền',
+                                            dataIndex: 'subtotal',
+                                            key: 'subtotal',
+                                            render: (v: number) => formatVND(v),
+                                        },
+                                    ]}
+                                />
+                            ) : (
+                                <div className='text-sm text-gray-500'>
+                                    Đơn này chưa có thiết bị nào.
+                                </div>
+                            )}
+                        </Card>
+
+                        <div className='flex justify-end'>
+                            <div className='text-right text-sm'>
+                                <div className='text-gray-500'>Tổng tiền đơn</div>
+                                <div className='text-lg font-semibold text-blue-600'>
+                                    {formatVND(detailData.booking.total || 0)}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                ) : (
+                    <div className='text-center text-sm text-gray-500'>
+                        Không có dữ liệu chi tiết.
+                    </div>
+                )}
+            </Modal>
+
+            <Modal
+                centered
+                width={440}
+                open={cancelCashModalOpen}
+                onCancel={() => setCancelCashModalOpen(false)}
+                footer={[
+                    <Button 
+                        key="back" 
+                        onClick={() => setCancelCashModalOpen(false)}
+                        className="h-10 rounded-xl font-bold px-6 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400"
+                    >
+                        Đóng
+                    </Button>,
+                    <Button 
+                        key="submit" 
+                        loading={cancelCashLoading}
+                        onClick={confirmCancelCash}
+                        className="bg-rose-600 hover:bg-rose-700 border-none h-10 rounded-xl font-bold px-6 shadow-lg shadow-rose-500/30 text-white"
+                    >
+                        Xác nhận hủy
+                    </Button>,
+                ]}
+                title={
+                    <div className="flex items-center gap-3 text-rose-600 dark:text-rose-400 font-black italic text-xl">
+                        <StopOutlined className="text-2xl" />
+                        HỦY ĐƠN TIỀN MẶT
+                    </div>
+                }
+            >
+                {cancelCashBooking && (
+                    <div className="py-4 space-y-4">
+                        {/* Booking summary card */}
+                        <div className="p-4 bg-slate-50 dark:bg-white/5 rounded-2xl border border-slate-100 dark:border-white/10 space-y-3">
+                            <div className="flex justify-between items-center">
+                                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Chi tiết đơn</span>
+                                <span className="text-xs font-black text-rose-500 bg-rose-50 dark:bg-rose-500/10 px-2 py-0.5 rounded-full">{cancelCashBooking.code}</span>
+                            </div>
+                            
+                            <div className="space-y-2.5">
+                                <div className="flex items-center gap-2.5 text-slate-700 dark:text-slate-200">
+                                    <MapPin size={14} className="text-blue-500" />
+                                    <span className="text-sm font-semibold">{cancelCashBooking.courtId?.name || 'Sân bãi'}</span>
+                                </div>
+                                <div className="flex items-center gap-2.5 text-slate-700 dark:text-slate-200">
+                                    <Clock size={14} className="text-amber-500" />
+                                    <span className="text-sm font-bold">
+                                        {dayjs(cancelCashBooking.date).format('DD/MM/YYYY')} 
+                                        <span className="mx-2 text-slate-400">|</span>
+                                        {cancelCashBooking.startTime} - {cancelCashBooking.endTime}
+                                    </span>
+                                </div>
+                                <div className="flex items-center justify-between pt-2 border-t border-slate-200/50 dark:border-white/5">
+                                    <span className="text-xs text-slate-500">Tiền cọc cần xử lý</span>
+                                    <span className="text-base font-black text-blue-600 dark:text-blue-400 italic">
+                                        {formatVND(cancelCashBooking.depositAmount || 0)}
+                                    </span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="space-y-3">
+                            <Checkbox
+                                className="premium-checkbox text-slate-700 dark:text-slate-300 font-semibold text-xs"
+                                checked={cancelRefundDeposit}
+                                onChange={(e) => setCancelRefundDeposit(e.target.checked)}
+                            >
+                                Đã hoàn tiền (cọc / toàn bộ) cho khách
+                            </Checkbox>
+
+                            <div className="relative">
+                                <TextArea
+                                    className="premium-input !rounded-2xl !bg-white dark:!bg-slate-900 !border-slate-200 dark:!border-white/10 text-xs italic"
+                                    rows={3}
+                                    value={cancelAdminReason}
+                                    onChange={(e) => setCancelAdminReason(e.target.value)}
+                                    placeholder="Ghi chú lý do hủy hoặc thông tin hoàn tiền..."
+                                />
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </Modal>
+
+            {showQrModal && qrData && (
+                <div
+                    className='fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4'
+                    style={{ zIndex: 2500 }}
+                >
+                    <div className="bg-white rounded-[2rem] overflow-hidden shadow-2xl relative w-full max-w-[400px] animate-in fade-in zoom-in duration-300">
+                        {/* Header */}
+                        <div className="bg-linear-to-br from-emerald-500 to-teal-600 p-6 text-center text-white relative">
+                            <div className="absolute top-0 right-0 w-32 h-32 bg-white/10 rounded-full blur-3xl -mr-10 -mt-10"></div>
+                            <div className="absolute bottom-0 left-0 w-24 h-24 bg-white/10 rounded-full blur-2xl -ml-10 -mb-10"></div>
+                            <h2 className="text-xl font-black uppercase tracking-widest relative z-10 drop-shadow-md">Thanh Toán Chuyển Khoản</h2>
+                            <p className="text-emerald-50 text-sm mt-1.5 font-semibold relative z-10 opacity-90">Mã đơn: #{paymentBooking?.code}</p>
+                        </div>
+
+                        <div className="p-7 bg-white relative">
+                            {/* Amount Section */}
+                            <div className="text-center mb-6">
+                                <span className="text-xs text-slate-400 font-bold uppercase tracking-widest block mb-2">Số tiền khách cần thanh toán</span>
+                                <div className="text-4xl font-black text-slate-800 font-mono tracking-tighter flex items-center justify-center gap-1">
+                                    {qrData.amount.toLocaleString('vi-VN')} <span className="text-2xl text-emerald-600">₫</span>
+                                </div>
+                            </div>
+
+                            {/* Ticket dashed divider */}
+                            <div className="flex items-center my-6 relative outline-hidden">
+                                <div className="absolute left-[-40px] w-8 h-8 bg-slate-900/60 rounded-full"></div>
+                                <div className="flex-1 border-t-2 border-dashed border-slate-200"></div>
+                                <div className="absolute right-[-40px] w-8 h-8 bg-slate-900/60 rounded-full"></div>
+                            </div>
+
+                            {/* QR Code Section */}
+                            <div className="bg-slate-50 p-5 rounded-3xl border border-slate-100 flex flex-col items-center justify-center shadow-inner relative overflow-hidden group">
+                                <div className="absolute inset-0 bg-emerald-500/5 opacity-0 group-hover:opacity-100 transition-opacity duration-500 rounded-3xl"></div>
+                                <div className="p-3 bg-white rounded-2xl shadow-sm border border-slate-100 relative z-10 w-56 h-56 flex items-center justify-center overflow-hidden">
+                                    <img
+                                        src={qrData.image}
+                                        alt='VietQR'
+                                        className='w-full h-full object-contain mix-blend-multiply scale-[1.02]'
+                                    />
+                                </div>
+                                
+                                <div className="mt-5 flex items-center justify-center gap-2">
+                                    <span className="flex h-2.5 w-2.5 relative">
+                                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
+                                    </span>
+                                    <p className="text-[10px] text-slate-500 font-black uppercase tracking-widest">
+                                        Mở App Ngân hàng quét để thanh toán
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Footer */}
+                        <div className="p-5 bg-white border-t border-slate-100 flex flex-col gap-3">
+                            <button
+                                onClick={() => setShowQrModal(false)}
+                                className="w-full py-3.5 bg-rose-500 hover:bg-rose-600 text-white font-black text-sm uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-rose-200 active:scale-95 flex items-center justify-center gap-2"
+                            >
+                                ❌ Đóng mã QR & Bỏ qua
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
